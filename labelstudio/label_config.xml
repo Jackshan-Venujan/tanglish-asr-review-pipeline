@@ -1,0 +1,32 @@
+<!--
+  Label Studio labeling interface for the transcript review.
+  Paste it in: project > Settings > Labeling Interface > Code.
+  The $names refer to fields of each task in data/labelstudio_import/<parquet>_tasks.json (modules/labelstudio.py).
+-->
+<View>
+  <Header value="Listen, then correct the transcript (Tamil / Tanglish). Space = play / pause."/>
+
+  <!-- One line of clip details: file name, duration, source columns (built in modules/labelstudio.py) -->
+  <Text name="info" value="$info"/>
+
+  <!-- The clip. Served by Label Studio's local file serving (labelstudio/start_labelstudio.sh) -->
+  <Audio name="audio" value="$audio" hotkey="space" speed="true"/>
+
+  <!-- Raw Parakeet output, read-only, to see what the LLM changed -->
+  <Header value="Raw Parakeet output (read-only, for comparison)" size="6"/>
+  <Text name="raw" value="$auto_transcript"/>
+
+  <!-- The text the reviewer edits. Pre-filled from the task's prediction: the LLM text, or the raw text where the
+       LLM fell back. Requires Settings > Annotation > "Use predictions to prelabel tasks".
+       The name "transcription" is what modules/build_dataset.py reads from the export. -->
+  <Header value="Transcript (pre-filled with the LLM-corrected text - edit it in place)" size="5"/>
+  <TextArea name="transcription" toName="audio" rows="4" editable="true" maxSubmissions="1" required="true"/>
+
+  <!-- Review decision (hotkeys 1 / 2 / 3). correct and corrected go into the dataset; reject is left out.
+       The name "status" is what modules/build_dataset.py reads from the export. -->
+  <Choices name="status" toName="audio" choice="single" showInline="true" required="true">
+    <Choice value="correct" hotkey="1" hint="Pre-filled text was already right"/>
+    <Choice value="corrected" hotkey="2" hint="I fixed the transcript"/>
+    <Choice value="reject" hotkey="3" hint="Unusable: noise, music, overlap, wrong language"/>
+  </Choices>
+</View>

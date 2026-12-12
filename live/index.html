@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="ta">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live Tamil transcriber · Parakeet Tamil Kili</title>
+<style>
+  :root { --bg: #f7f7f5; --fg: #1d1d1b; --dim: #6b6b66; --line: #dcdcd6; --accent: #0b6e4f; --rec: #c0392b; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #161615; --fg: #ececea; --dim: #9a9a94; --line: #33332f; --accent: #3fbf8f; --rec: #ff6b5b; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 16px/1.5 system-ui, "Segoe UI", "Nirmala UI", "Noto Sans Tamil", sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 32px 20px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--dim); margin: 0 0 24px; font-size: 14px; }
+  .bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 16px; }
+  button { font: inherit; padding: 8px 16px; border-radius: 8px; border: 1px solid var(--line);
+           background: transparent; color: var(--fg); cursor: pointer; }
+  button:disabled { opacity: .4; cursor: default; }
+  #rec { background: var(--accent); border-color: var(--accent); color: #fff; min-width: 120px; }
+  #rec.on { background: var(--rec); border-color: var(--rec); }
+  .meter { width: 120px; height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
+  .meter i { display: block; height: 100%; width: 0; background: var(--accent); transition: width 80ms linear; }
+  #out { min-height: 280px; padding: 18px 20px; border: 1px solid var(--line); border-radius: 12px;
+         font-size: 22px; line-height: 1.7; white-space: pre-wrap; word-wrap: break-word; }
+  #out:empty::before { content: attr(data-empty); color: var(--dim); font-size: 16px; }
+  .stats { display: flex; gap: 20px; flex-wrap: wrap; color: var(--dim); font-size: 13px; margin-top: 10px;
+           font-variant-numeric: tabular-nums; }
+  #status { color: var(--dim); font-size: 14px; }
+  #status.err { color: var(--rec); }
+</style>
+</head>
+<body>
+<main>
+  <h1>நேரடி தமிழ் எழுத்துப்படி · Live Tamil transcriber</h1>
+  <p class="sub">Parakeet Tamil Kili on your GPU. Audio goes only to the local server in WSL.</p>
+
+  <div class="bar">
+    <button id="rec">● Start</button>
+    <div class="meter" title="microphone level"><i id="lvl"></i></div>
+    <span id="status">ready</span>
+  </div>
+
+  <div id="out" data-empty="Press Start and speak in Tamil, English or both…" aria-live="polite"></div>
+
+  <div class="stats">
+    <span>behind your voice: <b id="s-lag">–</b></span>
+    <span>last step: <b id="s-ms">–</b></span>
+    <span>windows: <b id="s-cfg">–</b></span>
+  </div>
+
+  <div class="bar" style="margin-top:16px">
+    <button id="copy">Copy</button>
+    <button id="dl">Download .txt</button>
+    <button id="clear">Clear</button>
+  </div>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const out = $("#out"), recBtn = $("#rec");
+// AudioWorklet: hand every 128-sample block of raw PCM to the page.
+const WORKLET = `class Tap extends AudioWorkletProcessor { process(i) { const c = i[0] && i[0][0];
+  if (c) this.port.postMessage(c.slice(0)); return true; } } registerProcessor("tap", Tap);`;
+let ws = null, ctx = null, stream = null, node = null, timer = null, pending = [], pendingN = 0, recording = false;
+
+function status(msg, err = false) { const s = $("#status"); s.textContent = msg; s.classList.toggle("err", err); }
+
+function append(delta) {
+  if (!delta) return;
+  if (!out.textContent) delta = delta.replace(/^\s+/, "");
+  out.append(delta);
+  out.scrollTop = out.scrollHeight;
+}
+
+function flush() {
+  if (!pendingN || !ws || ws.readyState !== WebSocket.OPEN) return;
+  const buf = new Float32Array(pendingN);
+  let o = 0;
+  for (const c of pending) { buf.set(c, o); o += c.length; }
+  pending = []; pendingN = 0;
+  ws.send(buf.buffer);
+}
+
+function connect() {
+  return new Promise((resolve, reject) => {
+    const s = new WebSocket(`ws://${location.host}/ws`);
+    s.binaryType = "arraybuffer";
+    s.onopen = () => resolve(s);
+    s.onerror = () => reject(new Error("cannot reach the server - is live/server.py running?"));
+    s.onclose = () => { if (recording) { status("connection lost", true); teardown(); } };
+    s.onmessage = (e) => {
+      const d = JSON.parse(e.data);
+      if (d.type === "ready") {
+        $("#s-cfg").textContent = `${d.chunk}s chunk, ${d.left}s past, ${d.right}s ahead · ${d.device}`;
+      } else if (d.type === "text") {
+        append(d.delta);
+        $("#s-lag").textContent = `${d.lag.toFixed(1)} s`;
+        $("#s-ms").textContent = `${d.ms} ms`;
+      } else if (d.type === "done") {
+        status(d.saved ? `saved to ${d.saved}` : "done");
+        s.close(); ws = null;
+        recBtn.disabled = false;
+      }
+    };
+  });
+}
+
+async function start() {
+  recBtn.disabled = true;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: false,
+      noiseSuppression: false, autoGainControl: true } });
+  } catch (e) { status(`microphone: ${e.message}`, true); recBtn.disabled = false; return; }
+  try { ctx = new AudioContext({ sampleRate: 16000 }); } catch { ctx = new AudioContext(); }
+  let src;
+  try { src = ctx.createMediaStreamSource(stream); }
+  catch { await ctx.close(); ctx = new AudioContext(); src = ctx.createMediaStreamSource(stream); }  // Firefox
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" })));
+  node = new AudioWorkletNode(ctx, "tap");
+  const sink = ctx.createGain(); sink.gain.value = 0;
+  src.connect(node).connect(sink).connect(ctx.destination);
+
+  try { ws = await connect(); }
+  catch (e) { status(e.message, true); teardown(); recBtn.disabled = false; return; }
+  ws.send(JSON.stringify({ type: "start", rate: ctx.sampleRate }));
+  if (out.textContent) out.append("\n\n");
+
+  node.port.onmessage = (e) => {
+    pending.push(e.data); pendingN += e.data.length;
+    let p = 0; for (const v of e.data) p = Math.max(p, Math.abs(v));
+    $("#lvl").style.width = `${Math.min(100, p * 140)}%`;
+  };
+  timer = setInterval(flush, 100);
+  recording = true;
+  recBtn.textContent = "■ Stop"; recBtn.classList.add("on"); recBtn.disabled = false;
+  status(`listening (${ctx.sampleRate} Hz)`);
+}
+
+function teardown() {
+  recording = false;
+  clearInterval(timer); timer = null;
+  try { stream && stream.getTracks().forEach((t) => t.stop()); } catch {}
+  try { ctx && ctx.close(); } catch {}
+  stream = ctx = node = null;
+  $("#lvl").style.width = "0";
+  recBtn.textContent = "● Start"; recBtn.classList.remove("on");
+}
+
+function stop() {
+  if (node) node.port.onmessage = null;
+  flush();
+  teardown();
+  recBtn.disabled = true;
+  status("finishing the last words…");
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "stop" }));
+  else recBtn.disabled = false;
+}
+
+recBtn.addEventListener("click", () => (recording ? stop() : start()));
+$("#copy").addEventListener("click", async () => {
+  await navigator.clipboard.writeText(out.textContent); status("copied");
+});
+$("#clear").addEventListener("click", () => { out.textContent = ""; });
+$("#dl").addEventListener("click", () => {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([out.textContent + "\n"], { type: "text/plain;charset=utf-8" }));
+  a.download = `tamil-transcript-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.txt`;
+  a.click();
+});
+</script>
+</body>
+</html>

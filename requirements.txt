@@ -1,0 +1,47 @@
+# =====================================================================================================
+# Requirements - see readme.md "Setup" for the full steps.
+# Runs in WSL2 (Ubuntu) with an NVIDIA GPU. Two separate Python environments are used.
+# =====================================================================================================
+#
+# 1) MAIN ENVIRONMENT - the kili venv (every pipeline stage + the live transcriber)
+#
+#    The model's own repo provides torch, NeMo and the `kili` package. Clone it inside this project
+#    and create its venv with uv (https://docs.astral.sh/uv/):
+#
+#        git clone https://github.com/shrirajh/parakeet-tamil-kili.git
+#        cd parakeet-tamil-kili && uv sync && cd ..
+#        source parakeet-tamil-kili/.venv/bin/activate
+#        uv pip install -r requirements.txt          # the packages below (most are already there)
+#
+#    That venv brings (tested versions):
+#        python      3.12
+#        torch       2.8.0   (CUDA 12.8 build)
+#        nemo_toolkit 3.0.0  (ASR)
+#        kili        0.1.0
+#
+#    Packages this pipeline uses directly (tested versions in brackets):
+
+numpy>=2.0          # [2.5.5]
+pyarrow>=15         # [26.0.1]  parquet read / write
+soundfile>=0.12     # [0.14.0]  WAV read / write
+scipy>=1.11         # [1.18.1]  resampling (live transcriber)
+tqdm>=4.66          # [4.70.1]  progress bars
+pyyaml>=6.0         # [6.0.4]   config.yaml
+aiohttp>=3.9        # [3.14.5]  live transcriber web server
+datasets>=2.19      # [5.2.0]   optional: check the built dataset loads like on Hugging Face
+
+#    The fix stage (LLM) uses only the Python standard library - no extra package.
+#
+# 2) LABEL STUDIO - its OWN venv (its pinned packages clash with NeMo). Do not install into the kili venv:
+#
+#        python3 -m venv ~/venvs/labelstudio
+#        ~/venvs/labelstudio/bin/pip install "label-studio==1.23.2" "sentry-sdk==2.77.0"
+#
+#    (sentry-sdk is pinned because newer versions crash label-studio 1.23.2 at start-up.)
+#
+# 3) LLM FOR THE FIX STAGE - one of:
+#        Gemini API key in .env (copy .env.example)          -> config.yaml codeswitch.backend: gemini
+#        Ollama (https://ollama.com) + `ollama pull gemma3:4b` -> config.yaml codeswitch.backend: ollama
+#
+# 4) MODEL - shrirajh/parakeet-tamil-kili (~2.5 GB) downloads automatically from Hugging Face on the first
+#    transcribe run, into ~/.cache/huggingface.

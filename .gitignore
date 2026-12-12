@@ -1,0 +1,56 @@
+# ---- data: audio, metadata, Label Studio files, built datasets, eval results ----
+data/
+*.parquet
+*.wav
+*.flac
+*.mp3
+*.ogg
+*.m4a
+
+# ---- models and checkpoints ----
+*.nemo
+*.ckpt
+*.onnx
+*.pt
+*.pth
+*.bin
+*.safetensors
+
+# ---- third-party model repo (clone it yourself, see readme.md) ----
+parakeet-tamil-kili/
+
+# ---- secrets: API keys, tokens ----
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*token*
+credentials*.json
+.huggingface/
+
+# ---- personal output ----
+live/transcripts/
+
+# ---- Python, virtual environments ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# ---- temporary files, logs ----
+*.tmp
+*.log
+*.bak
+
+# ---- editors and OS ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+*:Zone.Identifier

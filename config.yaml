@@ -1,0 +1,65 @@
+# Pipeline configuration. Relative paths are resolved against the folder this file is in (the project root).
+# Each section is used by one stage of `python pipeline.py` (see readme.md "How it works").
+
+# ---- where everything lives (all stages). Everything under data/ is git-ignored ----
+paths:
+  input_parquet: data/input_parquet         # a .parquet file, or a folder of them (symlinks are fine)
+  audio_dir: data/audio                     # WAVs go to data/audio/<parquet name>/<id>.wav
+  metadata_dir: data/metadata               # one JSON per parquet; updated in place by every stage
+  labelstudio_import_dir: data/labelstudio_import
+  labelstudio_export_dir: data/labelstudio_export
+  dataset_dir: data/dataset                 # reviewed dataset (manifest.jsonl + parquet)
+
+# ---- stage 1: extract - which columns of the source parquet hold the audio and the id ----
+extract:
+  audio_column: audio                       # struct<bytes, path> column holding the audio
+  id_column: segment_id                     # column used as the record id / WAV file name
+  sample_rate: 16000                        # Parakeet expects 16 kHz mono
+  float_decimals: 4                         # round float metadata (parquet stores float32 noise like 8.369999885)
+
+# ---- stage 2: transcribe - the ASR model and GPU settings ----
+transcribe:
+  model: shrirajh/parakeet-tamil-kili       # Hugging Face id (already in ~/.cache/huggingface) or a .nemo file
+  device: cuda
+  bf16: true                                # RTX 3050 supports bf16; halves memory
+  batch_size: 8                             # halves automatically on CUDA out-of-memory
+  save_every: 10                            # write JSON progress every N batches (resume-safe)
+
+# ---- stage 3: fix - the LLM that cleans the transcript before review ----
+codeswitch:                                 # stage "fix": LLM clean-up before review (modules/codeswitch.py)
+  backend: gemini                           # gemini | ollama
+  prompt: prompts/codeswitch.txt            # the instructions - edit freely, no code change needed
+  batch_size: 15                            # clips per request (consecutive pieces of one conversation)
+  temperature: 0
+  gemini:
+    model: gemini-3.8-flash                 # any model your AI Studio key can use
+    api_key_env: GEMINI_API_KEY             # the key itself goes in .env (see .env.example), never in this file
+    min_interval_sec: 6.5                   # free tier is rate-limited per minute; 429s are retried anyway
+  ollama:
+    model: gemma3:4b                        # `ollama pull gemma3:4b` first; run when the GPU is free
+    url: http://localhost:11434/v1/chat/completions
+
+# ---- stage 5: dataset - the final parquet files ----
+dataset:
+  parts_per_file: 2                         # each source parquet -> 2 output files, numbered across all sources:
+                                            #   mydata-00001-of-00097 -> mydata-000002/000003-of-000194
+  max_parquet_mb: 400                       # safety limit: the build stops if a part would be larger
+  created_by: G.S.Jackshan Venujan          # hidden file metadata in every parquet (not a column)
+  columns:                                  # final parquet columns, in this order. Special names:
+    - original_filename                     #   audio               WAV bytes + file name (16 kHz)
+    - language_style                        #   tanglish_transcript the reviewed text (Parakeet -> LLM -> review)
+    - audio                                 #   duration            clip length in seconds
+    - tanglish_transcript                   # every other name is copied from the source parquet's column
+    - start_sec
+    - end_sec
+    - duration
+    - tanglish_score
+    - acoustic_ta_prob
+    - acoustic_en_prob
+    - segment_id
+    - conversation_id
+
+# ---- stage 4: labelstudio - the import file for the review ----
+labelstudio:
+  document_root: .                          # must equal LABEL_STUDIO_LOCAL_FILES_DOCUMENT_ROOT
+  model_version: parakeet-tamil-kili
