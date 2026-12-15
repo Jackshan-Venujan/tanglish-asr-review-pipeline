@@ -6,7 +6,7 @@
   python pipeline.py fix                   # LLM: English words to English, Tamil typos, punctuation
   python pipeline.py fix --limit 30        # try it on the first 30 clips
   python pipeline.py fix --eval            # compare raw vs LLM text against clips you already reviewed
-  python pipeline.py fix --backend ollama  # override codeswitch.backend
+  python pipeline.py fix --backend ollama  # only this backend (gemini | groq | ollama), no fallback chain
   python pipeline.py labelstudio           # import file; clips already reviewed are left out
   python pipeline.py dataset               # stage 5, after review: newest export in data/labelstudio_export/
   python pipeline.py dataset --export data/labelstudio_export/project-1.json
@@ -68,7 +68,10 @@ def stage_fix(cfg, parquets, args):
 
     c = dict(cfg.get("codeswitch", {}))
     if args.backend:
-        c["backend"] = args.backend
+        c["chain"] = [args.backend]  # only this backend, no fallback
+    elif args.eval:
+        chain = c.get("chain") or [c.get("backend", "gemini")]
+        c["chain"] = [chain] if isinstance(chain, str) else list(chain)[:1]  # score one model; others: --backend
     llm = LLM(c, cfg["root"])
     for js in _existing_jsons(cfg, parquets, "fix"):
         print(f"[3/4 fix{' --eval' if args.eval else ''}] {js}  ({llm.name})")
@@ -79,14 +82,16 @@ def stage_fix(cfg, parquets, args):
 
 
 def stage_labelstudio(cfg, parquets, args):
-    """4. metadata JSON -> data/labelstudio_import/<stem>_tasks.json, pre-filled for review. Then a person reviews
-    the clips in Label Studio and exports the result (JSON) into data/labelstudio_export/."""
+    """4. metadata JSON -> data/labelstudio_import/<task_file_prefix><stem>.json (e.g.
+    tanglish-dataset_zhagaram_train-00001-of-00097.json), pre-filled for review. Then a person reviews the clips in
+    Label Studio and exports the result (JSON) into data/labelstudio_export/."""
     from modules.labelstudio import build_tasks
 
     p, ls = cfg["paths"], cfg["labelstudio"]
+    prefix = ls.get("task_file_prefix", "")
     for js in _existing_jsons(cfg, parquets, "labelstudio"):
         print(f"[4/4 labelstudio] {js}")
-        build_tasks(js, p["labelstudio_import_dir"] / f"{js.stem}_tasks.json", cfg["root"], ls["document_root"],
+        build_tasks(js, p["labelstudio_import_dir"] / f"{prefix}{js.stem}.json", cfg["root"], ls["document_root"],
                     model_version=ls.get("model_version", "parakeet-tamil-kili"))
 
 
@@ -135,7 +140,8 @@ def main():
     ap.add_argument("--config", default=str(Path(__file__).with_name("config.yaml")))
     ap.add_argument("--parquet", help="a .parquet file or folder (overrides paths.input_parquet)")
     ap.add_argument("--limit", type=int, help="extract / fix only the first N rows of each parquet (for testing)")
-    ap.add_argument("--backend", choices=("gemini", "ollama"), help="fix stage: override codeswitch.backend")
+    ap.add_argument("--backend", choices=("gemini", "groq", "ollama"),
+                    help="fix stage: use only this backend instead of the codeswitch.chain fallback order")
     ap.add_argument("--eval", action="store_true",
                     help="fix stage: score raw vs LLM text against the clips already reviewed (metadata untouched)")
     ap.add_argument("--batch-size", type=int, help="override transcribe.batch_size")

@@ -27,17 +27,35 @@ transcribe:
 
 # ---- stage 3: fix - the LLM that cleans the transcript before review ----
 codeswitch:                                 # stage "fix": LLM clean-up before review (modules/codeswitch.py)
-  backend: gemini                           # gemini | ollama
+  chain: [gemini, groq, ollama]             # tried in this order (and each provider's models in their order): when
+                                            #   one runs out of daily quota (or is down), the next takes over.
+                                            #   A provider without a key in .env is skipped.
+                                            #   One backend only: chain: [gemini]  (or --backend on the command line)
   prompt: prompts/codeswitch.txt            # the instructions - edit freely, no code change needed
-  batch_size: 15                            # clips per request (consecutive pieces of one conversation)
+  batch_size: 6                             # clips per request (consecutive pieces of one conversation). 6 fits
+                                            #   Groq's free per-request size; 15 = fewer requests on Gemini. A batch
+                                            #   that is still too large is split in half automatically.
   temperature: 0
+  timeout_sec: 180                          # per request
   gemini:
-    model: gemini-3.8-flash                 # any model your AI Studio key can use
+    models:                                 # tried in this order - each model has its own free daily quota
+      - {model: gemini-3.8-flash,  retries: 3, timeout_sec: 60}
+      - {model: gemini-4-hydrogen, retries: 3, timeout_sec: 60}
+      - {model: gemini-3.6-flash,  retries: 3, timeout_sec: 60}
+#      - {model: gemma-4-31b-it,    retries: 3, timeout_sec: 60}   # disabled: often overloaded (503), wastes time
     api_key_env: GEMINI_API_KEY             # the key itself goes in .env (see .env.example), never in this file
     min_interval_sec: 6.5                   # free tier is rate-limited per minute; 429s are retried anyway
+  groq:
+    model: qwen/qwen3.8-27b                 # CHECK the exact id: Groq console -> Models (or GET /openai/v1/models)
+    api_key_env: GROQ_API_KEY
+    min_interval_sec: 2.5                   # free tier is rate-limited per minute
+    extra_body: {reasoning_effort: none}    # no "thinking" - it only slows this edit task down
   ollama:
-    model: gemma3:4b                        # `ollama pull gemma3:4b` first; run when the GPU is free
+    model: qwen3.5:4b                       # `ollama pull qwen3.5:4b` first; runs on this GPU (fix stage only)
     url: http://localhost:11434/v1/chat/completions
+    timeout_sec: 600                        # local model is slower than the cloud ones
+    retries: 1                              # if Ollama is not running, give up quickly
+    extra_body: {reasoning_effort: none}    # no "thinking"
 
 # ---- stage 5: dataset - the final parquet files ----
 dataset:
@@ -63,3 +81,4 @@ dataset:
 labelstudio:
   document_root: .                          # must equal LABEL_STUDIO_LOCAL_FILES_DOCUMENT_ROOT
   model_version: parakeet-tamil-kili
+  task_file_prefix: tanglish-dataset_       # import file = <prefix><parquet name>.json; Label Studio names the project after it

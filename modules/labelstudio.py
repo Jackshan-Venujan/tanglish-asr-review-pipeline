@@ -4,16 +4,21 @@ Each task:
   data.audio            "/data/local-files/?d=<path relative to document_root>"  (Label Studio local file serving)
   data.record_id        links the reviewed task back to the metadata JSON in stage 5
   data.auto_transcript  the raw Parakeet output (shown read-only, to see what the LLM changed)
+  data.llm_transcript   the pre-filled text as plain text, so it can be read in the Data Manager table (not edited)
   data.llm              LLM result: ok / fallback / error / not run (also a Data Manager column)
   data.<display field>  the review format below, shown in the task and as Data Manager columns (filter / sort)
   predictions[0]        the text to start from: the LLM text when it passed its checks, else the raw text
+
+Every key under data is a Data Manager column; predictions are not, which is why llm_transcript repeats the
+pre-filled text there. Editing happens only in the prediction-filled textarea.
 
 Clips that already have a review in the metadata (copied there by the dataset stage) are left out, so importing
 the new file into the same project does not duplicate work already done.
 
 Display format (DISPLAY_FIELDS): file_name, duration, source_url, source_title, channel, source_type, category,
 license, start_time, end_time, snr_db, tamil_prob, music_prob. Filled from the source parquet's columns where they
-exist (category = language_style, tamil_prob = acoustic_ta_prob); the rest are null.
+exist (category = language_style, tamil_prob = acoustic_ta_prob). Fields the source has no data for are left out
+of the task, so they do not show up as empty columns.
 
 Use with labelstudio/label_config.xml (from_name "transcription", to_name "audio", choices "status").
 """
@@ -66,13 +71,14 @@ def build_tasks(metadata_path: str | Path, output_path: str | Path, root: str | 
         rel = rel_path(audio, document_root)
         if rel.startswith("/"):
             raise ValueError(f"{audio} is outside the Label Studio document root {document_root}")
-        shown = display_fields(r)
+        shown = {k: v for k, v in display_fields(r).items() if v is not None}
         data = {
             "record_id": r["id"],
             "audio": "/data/local-files/?d=" + quote(rel),
+            "llm_transcript": text or "",
             "auto_transcript": raw or "",
             "llm": r.get("fix_status") or "not run",
-            "info": "  |  ".join(f"{k}: {v}" for k, v in shown.items() if v is not None),
+            "info": "  |  ".join(f"{k}: {v}" for k, v in shown.items()),
         }
         data.update(shown)
         task = {"data": data}

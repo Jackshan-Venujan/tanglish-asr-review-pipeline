@@ -9,15 +9,18 @@ It never replaces the raw text: the result goes into new fields of the metadata 
   "fix_status"        ok | fallback (failed a check - review starts from the raw text) | error (no answer; retried
                       on the next run)
   "fix_note"          why it fell back;  "fix_candidate"  the rejected LLM text (to tune the prompt)
-  "fix_model"         backend/model used
+  "fix_model"         backend/model that answered (with a fallback chain this can differ from clip to clip)
 
 Safety checks on every answer (a failed check -> fallback to the raw text):
   word count within max(2, 20 %) of the raw text, length 0.6-1.6x, every English word of the raw text still there,
   no characters outside Tamil / Latin / digits / basic punctuation.
 
-Backends (config.yaml -> codeswitch.backend), both through the OpenAI-compatible chat API, standard library only:
-  gemini   Google AI Studio key in the env var named by api_key_env (default GEMINI_API_KEY)
-  ollama   local server, e.g. `ollama pull gemma3:4b`
+Backends, all through the OpenAI-compatible chat API, standard library only. config.yaml -> codeswitch.chain lists
+them in order of preference; when one runs out of daily quota (or is down) the next takes over (see class LLM):
+  gemini   Google AI Studio, key in .env as GEMINI_API_KEY
+  groq     Groq cloud, key in .env as GROQ_API_KEY
+  ollama   local server on this machine, e.g. `ollama pull qwen3.5:4b`
+Keys are read from <project root>/.env (a key exported in the terminal wins).
 
 Clips go in batches of consecutive pieces of one conversation (fewer requests for the free-tier limits, and the
 LLM sees the context). Progress is saved after every batch; an interrupted run just continues.
@@ -44,9 +47,13 @@ from .jsonio import read_json, write_json
 BACKENDS = {
     "gemini": {"url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
                "model": "gemini-2.5-flash", "api_key_env": "GEMINI_API_KEY", "min_interval_sec": 6.5},
+    "groq": {"url": "https://api.groq.com/openai/v1/chat/completions",
+             "model": None, "api_key_env": "GROQ_API_KEY", "min_interval_sec": 2.0},
     "ollama": {"url": "http://localhost:11434/v1/chat/completions",
-               "model": "gemma3:4b", "api_key_env": None, "min_interval_sec": 0},
+               "model": "qwen3.5:4b", "api_key_env": None, "min_interval_sec": 0, "retries": 1},
 }
+DAILY_QUOTA = re.compile(r"per\s*_?day|daily", re.I)  # Gemini: ...PerDay..., Groq: "tokens per day (TPD)"
+LONG_WAIT_SEC = 300  # a 429 asking to wait longer than this is treated like a used-up daily quota
 
 LATIN_WORD = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)?")
 ALLOWED = re.compile(r"^[஀-௿A-Za-z0-9\s.,?!'\"\-:;()%&/‌‍]*$")
@@ -60,75 +67,209 @@ def prefill_text(r: dict) -> str | None:
     return r.get("transcript")
 
 
+def load_dotenv(path: Path) -> None:
+    """Read KEY=value lines from a .env file into os.environ (no extra package needed).
+
+    A variable already set in the terminal wins over the file. Blank lines and # comments are ignored;
+    an optional `export ` prefix and surrounding quotes around the value are stripped."""
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.removeprefix("export ").strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        if key and not os.environ.get(key):
+            os.environ[key] = value
+
+
 # ---------------------------------------------------------------- LLM client
 
-class LLM:
-    def __init__(self, cfg: dict, root: Path):
-        backend = cfg.get("backend", "gemini")
-        if backend not in BACKENDS:
-            raise ValueError(f"codeswitch.backend must be one of {list(BACKENDS)}, got {backend!r}")
-        base = {**BACKENDS[backend], **{k: v for k, v in cfg.get(backend, {}).items() if v is not None}}
-        self.backend, self.model, self.url = backend, base["model"], base["url"]
+class BackendConfigError(RuntimeError):
+    """Bad key, unknown model, wrong URL...: stop the run instead of failing every batch."""
+
+
+class BackendsExhausted(Exception):
+    """Every backend in the chain is out of quota (or keeps failing): stop; finished clips are already saved."""
+
+
+class RequestTooLarge(Exception):
+    """A backend refused the request as too large for its limits (Groq free tier: tokens per minute).
+    _run_batch splits the batch in half and tries again; a single clip that is still too large goes down the chain."""
+
+
+class _Unavailable(Exception):
+    """One backend could not answer this batch. daily=True: its daily quota is used up (skip it for this run).
+    too_large=True: this request is bigger than the backend accepts - retrying the same request never helps."""
+
+    def __init__(self, msg: str, daily: bool = False, too_large: bool = False):
+        super().__init__(msg)
+        self.daily = daily
+        self.too_large = too_large
+
+
+def _seconds(value) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None  # missing, or an HTTP date
+
+
+class _Backend:
+    """One entry of codeswitch.chain: an OpenAI-compatible chat endpoint with its own rate limit and retries."""
+
+    def __init__(self, kind: str, base: dict, cfg: dict):
+        self.kind, self.model, self.url = kind, base.get("model"), base["url"]
+        self.key_env = base.get("api_key_env")
+        self.key = os.environ.get(self.key_env) if self.key_env else None
         self.min_interval = float(base.get("min_interval_sec", 0))
-        self.temperature = cfg.get("temperature", 0)
-        self.timeout = cfg.get("timeout_sec", 180)
-        self.retries = cfg.get("retries", 5)
+        self.timeout = base.get("timeout_sec", cfg.get("timeout_sec", 180))
+        self.retries = base.get("retries", cfg.get("retries", 5))
         self.extra = base.get("extra_body") or {}
-        self.key = None
-        if base.get("api_key_env"):
-            self.key = os.environ.get(base["api_key_env"])
-            if not self.key:
-                raise SystemExit(f"codeswitch: set your API key first:  export {base['api_key_env']}=...  "
-                                 f"(Google AI Studio -> Get API key)")
-        prompt = Path(cfg.get("prompt", "prompts/codeswitch.txt"))
-        self.system = (prompt if prompt.is_absolute() else root / prompt).read_text(encoding="utf-8")
-        self._last = 0.0
+        self.exhausted = False  # daily quota used up: skipped for the rest of this run
+        self.last = 0.0
 
     @property
     def name(self) -> str:
-        return f"{self.backend}/{self.model}"
+        return f"{self.kind}/{self.model}"
 
-    def chat(self, user: str) -> str:
-        body = {"model": self.model, "temperature": self.temperature,
+
+class LLM:
+    """The chain of backends from config.yaml (codeswitch.chain), tried in order for every batch.
+
+    429 per-minute limit / 5xx / offline -> wait and retry; retries used up -> the next backend answers this batch.
+    429 daily quota (or a very long Retry-After) -> that backend is skipped for the rest of the run.
+    Other 4xx (bad key, unknown model) -> BackendConfigError: the run stops, fix config.yaml / .env.
+    All backends out of quota, or 3 batches in a row failed on all of them -> BackendsExhausted: the run stops."""
+
+    def __init__(self, cfg: dict, root: Path):
+        chain = cfg.get("chain") or [cfg.get("backend", "gemini")]
+        chain = [chain] if isinstance(chain, str) else list(chain)
+        unknown = [k for k in chain if k not in BACKENDS]
+        if unknown:
+            raise ValueError(f"codeswitch.chain: unknown backend(s) {unknown}, choose from {list(BACKENDS)}")
+        load_dotenv(Path(root) / ".env")  # <project root>/.env; a key exported in the terminal still wins
+        self.backends: list[_Backend] = []
+        for kind in chain:
+            base = {**BACKENDS[kind], **{k: v for k, v in (cfg.get(kind) or {}).items() if v is not None}}
+            key_env = base.get("api_key_env")
+            if key_env and not os.environ.get(key_env):
+                msg = f"no API key - put {key_env}=... in {Path(root) / '.env'} (or export it in the terminal)"
+                if len(chain) == 1:
+                    raise SystemExit(f"codeswitch: {kind}: {msg}")
+                print(f"  codeswitch: skipping {kind}: {msg}")
+                continue
+            # several models of one provider: each has its own daily quota, so each is its own step in the chain.
+            # An entry is a model name, or {model: ..., min_interval_sec: ...} to override settings for that model.
+            models = base.pop("models", None) or [base.get("model")]
+            for m in models:
+                b = _Backend(kind, {**base, **(m if isinstance(m, dict) else {"model": m})}, cfg)
+                if not b.model:
+                    raise SystemExit(f"codeswitch: set codeswitch.{kind}.model (or models) in config.yaml")
+                self.backends.append(b)
+        if not self.backends:
+            raise SystemExit("codeswitch: no usable backend in codeswitch.chain (see the messages above)")
+        self.current = self.backends[0]
+        self.temperature = cfg.get("temperature", 0)
+        prompt = Path(cfg.get("prompt", "prompts/codeswitch.txt"))
+        self.system = (prompt if prompt.is_absolute() else root / prompt).read_text(encoding="utf-8")
+        self._failed_batches = 0
+        if len(self.backends) > 1:
+            print("  LLM chain: " + " -> ".join(b.name for b in self.backends))
+
+    @property
+    def name(self) -> str:
+        """The backend that answered last (recorded as fix_model on every clip)."""
+        return self.current.name
+
+    def chat(self, user: str, can_split: bool = False) -> str:
+        """can_split: the caller can split this batch - a 'request too large' answer then raises RequestTooLarge
+        (same backend, smaller requests) instead of moving on to the next backend."""
+        errors = []
+        for b in self.backends:
+            if b.exhausted:
+                continue
+            try:
+                answer = self._call(b, user)
+            except _Unavailable as e:
+                errors.append(f"{b.name}: {e}")
+                if e.too_large and can_split:
+                    tqdm.write(f"  {b.name}: request too large - splitting the batch in half")
+                    raise RequestTooLarge(str(e)) from None
+                if e.daily:
+                    b.exhausted = True
+                    tqdm.write(f"  {b.name}: daily quota used up - using the next backend for the rest of this run")
+                else:
+                    tqdm.write(f"  {b.name}: {e} - trying the next backend for this batch")
+                continue
+            if b is not self.current:
+                tqdm.write(f"  now using {b.name}")
+                self.current = b
+            self._failed_batches = 0
+            return answer
+        if all(b.exhausted for b in self.backends):
+            raise BackendsExhausted("every backend in codeswitch.chain is out of quota (" + "; ".join(errors) + ")")
+        self._failed_batches += 1
+        if self._failed_batches >= 3:
+            raise BackendsExhausted("3 batches in a row failed on every backend (" + "; ".join(errors) + ")")
+        raise RuntimeError("every backend failed for this batch (" + "; ".join(errors) + ")")
+
+    def _call(self, b: _Backend, user: str) -> str:
+        body = {"model": b.model, "temperature": self.temperature,
                 "response_format": {"type": "json_object"},
                 "messages": [{"role": "system", "content": self.system}, {"role": "user", "content": user}],
-                **self.extra}
-        headers = {"Content-Type": "application/json"}
-        if self.key:
-            headers["Authorization"] = f"Bearer {self.key}"
+                **b.extra}
+        # an explicit User-Agent: Groq's Cloudflare blocks urllib's default one (HTTP 403, error code 1010)
+        headers = {"Content-Type": "application/json", "User-Agent": "parakeet-tamil-kili/1.0"}
+        if b.key:
+            headers["Authorization"] = f"Bearer {b.key}"
         delay = 5.0
-        for attempt in range(self.retries + 1):
-            wait = self.min_interval - (time.time() - self._last)
+        for attempt in range(b.retries + 1):
+            wait = b.min_interval - (time.time() - b.last)
             if wait > 0:
                 time.sleep(wait)
-            self._last = time.time()
-            req = urllib.request.Request(self.url, json.dumps(body).encode(), headers, method="POST")
+            b.last = time.time()
+            req = urllib.request.Request(b.url, json.dumps(body).encode(), headers, method="POST")
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                with urllib.request.urlopen(req, timeout=b.timeout) as resp:
                     return json.loads(resp.read())["choices"][0]["message"]["content"] or ""
             except urllib.error.HTTPError as e:
-                detail = e.read().decode(errors="replace")[:300]
-                if e.code in (429, 500, 502, 503, 504) and attempt < self.retries:
-                    pause = float(e.headers.get("Retry-After") or delay)
-                    tqdm.write(f"  {self.name}: HTTP {e.code}, waiting {pause:.0f} s ({detail[:120]})")
-                    time.sleep(pause)
-                    delay = min(delay * 2, 120)
-                    continue
-                raise RuntimeError(f"{self.name}: HTTP {e.code}: {detail}") from None
-            except (urllib.error.URLError, TimeoutError) as e:
-                if attempt < self.retries:
-                    tqdm.write(f"  {self.name}: {e}, retrying in {delay:.0f} s")
+                detail = e.read().decode(errors="replace")  # whole body: the quota type can be far down
+                short = " ".join(detail.split())[:200]
+                retry_after = _seconds(e.headers.get("Retry-After"))
+                if e.code == 413 or "request too large" in detail.lower():  # waiting never helps: no retries
+                    raise _Unavailable(f"HTTP {e.code} request too large", too_large=True) from None
+                if e.code == 429 and (DAILY_QUOTA.search(detail) or (retry_after or 0) > LONG_WAIT_SEC):
+                    raise _Unavailable(f"HTTP 429 daily quota ({short})", daily=True) from None
+                if e.code in (429, 500, 502, 503, 504):
+                    if attempt < b.retries:
+                        pause = retry_after or delay
+                        tqdm.write(f"  {b.name}: HTTP {e.code}, waiting {pause:.0f} s ({short[:120]})")
+                        time.sleep(pause)
+                        delay = min(delay * 2, 120)
+                        continue
+                    raise _Unavailable(f"HTTP {e.code} after {b.retries} retries") from None
+                if "json_validate_failed" in detail or "failed to generate json" in detail.lower():
+                    raise _Unavailable(f"HTTP {e.code}: no valid JSON in the answer") from None  # Groq JSON mode
+                raise BackendConfigError(f"{b.name}: HTTP {e.code}: {short}") from None
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+                if attempt < b.retries:
+                    tqdm.write(f"  {b.name}: {e}, retrying in {delay:.0f} s")
                     time.sleep(delay)
                     delay = min(delay * 2, 120)
                     continue
-                hint = "  (is `ollama serve` running?)" if self.backend == "ollama" else ""
-                raise RuntimeError(f"{self.name}: {e}{hint}") from None
+                hint = " (is Ollama running? `ollama serve`)" if b.kind == "ollama" else ""
+                raise _Unavailable(f"{e}{hint}") from None
         raise RuntimeError("unreachable")
 
 
 def _parse(content: str) -> dict[str, str]:
     """LLM answer -> {id: text}. Tolerates ```json fences and text around the JSON object."""
-    s = content.strip()
+    s = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()  # reasoning models that still "think"
     s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s)
     if not s.startswith("{"):
         a, b = s.find("{"), s.rfind("}")
@@ -183,14 +324,20 @@ def _batches(records: list[dict], todo_ids: set, size: int):
 
 
 def _run_batch(llm: LLM, context: str, batch: list[dict]) -> list[dict]:
-    """-> one result dict per record: {fixed_transcript, fix_status, fix_note, fix_candidate}."""
+    """-> one result dict per record: {fixed_transcript, fix_status, fix_note, fix_candidate}.
+    A backend that finds the request too large gets the batch in two halves (recursively); a single clip that is
+    still too large goes to the next backend in the chain (in the end the local model)."""
     payload = {"context_before": context,
                "items": [{"id": str(i + 1), "text": r["transcript"]} for i, r in enumerate(batch)]}
     try:
-        answer = _parse(llm.chat(json.dumps(payload, ensure_ascii=False)))
+        answer = _parse(llm.chat(json.dumps(payload, ensure_ascii=False), can_split=len(batch) > 1))
+    except RequestTooLarge:
+        mid = len(batch) // 2  # the halves are consecutive clips: the right half's context is the clip before it
+        return (_run_batch(llm, context, batch[:mid]) +
+                _run_batch(llm, batch[mid - 1].get("transcript") or "", batch[mid:]))
+    except BackendConfigError:
+        raise  # bad key / bad model name: stop instead of failing every batch
     except (RuntimeError, ValueError) as e:  # ValueError covers bad JSON
-        if isinstance(e, RuntimeError) and "HTTP 4" in str(e) and "HTTP 429" not in str(e):
-            raise  # bad key / bad model name: stop instead of failing every batch
         tqdm.write(f"  batch failed: {e}")
         return [{"fixed_transcript": None, "fix_status": "error", "fix_note": str(e)[:300], "fix_candidate": None}
                 for _ in batch]
@@ -220,8 +367,14 @@ def fix_json(llm: LLM, metadata_path: str | Path, batch_size: int = 15, limit: i
         todo = todo[:limit]
     print(f"  {len(todo)} clips to correct with {llm.name} ({len(records) - len(todo)} done or skipped)")
     bar = tqdm(total=len(todo), unit="clip")
+    stopped = None
     for context, batch in _batches(records, {r["id"] for r in todo}, batch_size):
-        for r, res in zip(batch, _run_batch(llm, context, batch)):
+        try:
+            results = _run_batch(llm, context, batch)
+        except BackendsExhausted as e:
+            stopped = str(e)
+            break
+        for r, res in zip(batch, results):
             r.update(res, fix_model=llm.name)
         write_json(metadata_path, records)
         bar.update(len(batch))
@@ -230,6 +383,9 @@ def fix_json(llm: LLM, metadata_path: str | Path, batch_size: int = 15, limit: i
     stats["changed"] = sum(1 for r in records if r.get("fix_status") == "ok"
                            and r["fixed_transcript"] != r.get("transcript"))
     print(f"  fix status: {stats}  (fallback = review starts from the raw text; error = retried on the next run)")
+    if stopped:
+        raise SystemExit(f"fix stopped: {stopped}\n"
+                         f"  finished clips are saved - run the same command again later to continue")
     return stats
 
 
@@ -266,7 +422,11 @@ def evaluate(llm: LLM, metadata_path: str | Path, eval_dir: str | Path, batch_si
     print(f"  eval: {len(gold)} reviewed clips, {len(todo)} to run with {llm.name} (cache {cache_path})")
     bar = tqdm(total=len(todo), unit="clip")
     for context, batch in _batches(records, todo, batch_size):
-        for r, res in zip(batch, _run_batch(llm, context, batch)):
+        try:
+            results = _run_batch(llm, context, batch)
+        except BackendsExhausted as e:
+            raise SystemExit(f"eval stopped: {e}\n  results so far are cached - run it again later to continue")
+        for r, res in zip(batch, results):
             cache[r["id"]] = res
         write_json(cache_path, cache)
         bar.update(len(batch))

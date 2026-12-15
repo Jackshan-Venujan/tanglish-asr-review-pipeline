@@ -43,7 +43,7 @@ One source parquet file goes through these steps. Every step reads and adds to t
 |---|---|---|---|---|
 | 1 | **Extract** | `python pipeline.py extract` | CPU | source parquet → one WAV per row (16 kHz mono) + metadata JSON |
 | 2 | **Transcribe** | `python pipeline.py transcribe` | GPU (Parakeet) | WAV → raw transcript |
-| 3 | **LLM fix** | `python pipeline.py fix` | LLM (Gemini or Ollama) | raw transcript → cleaned transcript (checked; falls back to raw if the LLM changed too much) |
+| 3 | **LLM fix** | `python pipeline.py fix` | LLM (Gemini → Groq → local Ollama fallback) | raw transcript → cleaned transcript (checked; falls back to raw if the LLM changed too much) |
 | 4 | **Import file** | `python pipeline.py labelstudio` | CPU | metadata → Label Studio tasks, pre-filled with the cleaned text |
 | 5 | **Review** | in Label Studio | **a person** | listen, correct, mark correct / corrected / reject |
 | 6 | **Export** | Label Studio → Export → JSON | a person | reviews → export file in `data/labelstudio_export/` |
@@ -55,10 +55,9 @@ One source parquet file goes through these steps. Every step reads and adds to t
 ## Step by step: one source file from start to finish
 
 ```bash
-# 0. every session: the environment (and the LLM key)
+# 0. every session: the environment (LLM keys are read from .env automatically)
 cd ~/projects/Parakeet_Tamil_Kili
 source parakeet-tamil-kili/.venv/bin/activate
-set -a; source .env; set +a
 
 # 1. put the source file in the project
 cp /path/to/mydata-00001-of-00097.parquet data/input_parquet/
@@ -68,7 +67,7 @@ python pipeline.py
 
 # 3. review: start Label Studio in a second terminal, open http://localhost:8080
 bash labelstudio/start_labelstudio.sh
-#    import data/labelstudio_import/mydata-00001-of-00097_tasks.json, review every clip, Export -> JSON
+#    import data/labelstudio_import/tanglish-dataset_mydata-00001-of-00097.json, review every clip, Export -> JSON
 
 # 4. build the final dataset from the export
 cp ~/.local/share/label-studio/export/<newest export>.json data/labelstudio_export/
@@ -118,10 +117,10 @@ uv pip install -r requirements.txt
 python3 -m venv ~/venvs/labelstudio
 ~/venvs/labelstudio/bin/pip install "label-studio==1.23.2" "sentry-sdk==2.77.0"
 
-# 4. LLM key for the fix stage (Gemini): copy the template and put your key in it
-cp .env.example .env          # then edit .env:  GEMINI_API_KEY=...
-#    or, for a local model instead:  install Ollama (https://ollama.com), `ollama pull gemma3:4b`,
-#    and set codeswitch.backend: ollama in config.yaml
+# 4. LLM keys for the fix stage: copy the template and put your keys in it
+cp .env.example .env          # then edit .env:  GEMINI_API_KEY=...  GROQ_API_KEY=...
+#    local last-resort fallback: install Ollama (https://ollama.com) and `ollama pull qwen3.5:4b`
+#    the order is set in config.yaml -> codeswitch.chain
 
 # 5. check everything
 python check_env.py           # packages, GPU, model, input files (read-only)
@@ -133,8 +132,7 @@ The model (~2.5 GB) downloads automatically from Hugging Face on the first trans
 
 ```bash
 cd ~/projects/Parakeet_Tamil_Kili
-source parakeet-tamil-kili/.venv/bin/activate
-set -a; source .env; set +a                      # loads GEMINI_API_KEY (only needed for the fix stage)
+source parakeet-tamil-kili/.venv/bin/activate     # LLM keys come from .env automatically
 
 # in a second terminal, when reviewing:
 bash ~/projects/Parakeet_Tamil_Kili/labelstudio/start_labelstudio.sh      # then open http://localhost:8080
@@ -160,7 +158,7 @@ data/metadata/<parquet>.json                     + fixed_transcript, fix_status 
         │
         │  4. labelstudio  modules/labelstudio.py
         ▼
-data/labelstudio_import/<parquet>_tasks.json     tasks pre-filled with the LLM text (raw text shown alongside);
+data/labelstudio_import/tanglish-dataset_<parquet>.json   tasks pre-filled with the LLM text (raw text shown alongside);
         │                                        clips already reviewed are left out
         │  manual review in Label Studio  →  Export JSON
         ▼
@@ -204,11 +202,28 @@ words. Answers that fail the checks (word count, length, English words kept, scr
 ```bash
 python pipeline.py fix --limit 30                # try 30 clips; look at fixed_transcript in data/metadata/*.json
 python pipeline.py fix                           # all clips; resumable, errors are retried on the next run
-python pipeline.py fix --eval                    # score raw vs LLM text against clips already reviewed
+python pipeline.py fix --backend groq            # one backend only, no fallback
+python pipeline.py fix --eval                    # score raw vs LLM text against clips already reviewed (first backend)
 python pipeline.py fix --eval --backend ollama   # same with the local model
 ```
 
-- Behaviour: edit `prompts/codeswitch.txt` (no code change). Model and backend: `config.yaml → codeswitch`.
+**Fallback chain** (`config.yaml → codeswitch.chain`, default `[gemini, groq, ollama]`): every batch goes to the
+first backend that is still available. A provider can list several models (`gemini: models: [...]`); each model has
+its own daily quota, so each is its own step - e.g. gemini-3.8-flash → gemini-4-hydrogen → gemini-3.6-flash →
+groq qwen3.8-27b → local qwen3.5:4b.
+
+| Situation | What happens |
+|---|---|
+| 429 per-minute limit, 5xx, network error | wait and retry; when the retries are used up, the next backend answers this batch |
+| 429 daily quota (Gemini `PerDay`, Groq `per day`) | that backend is skipped for the rest of the run |
+| "Request too large" (Groq free tier) / HTTP 413 | no retries: the batch is split in half for the same backend (again if needed); a single clip that is still too large goes to the next backend (the local model) |
+| bad key, unknown model (other 4xx) | the run stops - fix `config.yaml` / `.env` |
+| every backend out of quota, or 3 batches in a row failed on all | the run stops; finished clips are saved, run again later |
+| a backend has no key in `.env` | it is left out of the chain (with a message) |
+
+`fix_model` in the metadata records which backend answered each clip.
+
+- Behaviour: edit `prompts/codeswitch.txt` (no code change). Models and order: `config.yaml → codeswitch`.
 - `--eval` leaves the metadata alone and writes `data/eval/codeswitch_<parquet>_<model>.csv` (raw / LLM / reviewed).
 - Gemini free tier: requests are rate-limited, and Google may use the text you send. Use Ollama to keep data local.
 
@@ -219,13 +234,34 @@ python pipeline.py fix --eval --backend ollama   # same with the local model
 3. **Settings → Cloud Storage → Add Source Storage → Local files**, absolute path `<project>/data/audio`
    (the script prints it). Save it; don't sync - tasks come from the import file.
 4. **Settings → Annotation → "Use predictions to prelabel tasks"** on.
-5. **Import** → `data/labelstudio_import/<parquet>_tasks.json`.
+5. **Import** → `data/labelstudio_import/tanglish-dataset_<parquet>.json` (the prefix is
+   `config.yaml → labelstudio.task_file_prefix`; Label Studio names the project after this file).
 6. Per clip: listen (Space), fix the text, pick **correct / corrected / reject** (1 / 2 / 3), Submit (Ctrl+Enter).
 7. **Export → JSON**. Copy the file into `data/labelstudio_export/` (Label Studio also keeps a copy in
    `~/.local/share/label-studio/export/`), then run `python pipeline.py dataset`.
 
 You can export and rebuild as often as you like while the review is in progress. Rejected and unreviewed clips
 are not put in the dataset.
+
+**What the reviewer sees.** The task screen (`labelstudio/label_config.xml`): clip details line, audio player,
+raw Parakeet output (read-only), the **Transcript** box (pre-filled with the LLM text - the only place you edit),
+and correct / corrected / reject.
+
+The task list (Data Manager) has one column per field of the task's `data` (`modules/labelstudio.py`); pick them
+with **Columns**:
+
+| Column | Content |
+|---|---|
+| `llm_transcript` | the pre-filled text (LLM text, or raw text where the LLM fell back) - to read and search in the table; edits go in the Transcript box |
+| `auto_transcript` | raw Parakeet output |
+| `llm` | LLM result: ok / fallback / error / not run |
+| `file_name`, `duration`, `category`, `start_time`, `end_time`, `tamil_prob` | from the source parquet (fields the source has no data for are left out) |
+| `record_id`, `audio`, `info` | clip id (links the review back to the metadata), audio URL, the clip details line |
+
+**Re-importing a rebuilt tasks file** into the same project adds every clip again. Export and run
+`python pipeline.py dataset` first (reviewed clips are then left out of the rebuilt file), then
+in the task list tick the header checkbox (selects all tasks) → **Tasks → Delete tasks**, then import. Don't use
+Delete Project: it also removes the labeling interface, storage and prelabel settings.
 
 ## Final dataset
 

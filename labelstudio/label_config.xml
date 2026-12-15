@@ -1,7 +1,7 @@
 <!--
   Label Studio labeling interface for the transcript review.
   Paste it in: project > Settings > Labeling Interface > Code.
-  The $names refer to fields of each task in data/labelstudio_import/<parquet>_tasks.json (modules/labelstudio.py).
+  The $names refer to fields of each task in data/labelstudio_import/tanglish-dataset_<parquet>.json (modules/labelstudio.py).
 -->
 <View>
   <Header value="Listen, then correct the transcript (Tamil / Tanglish). Space = play / pause."/>
