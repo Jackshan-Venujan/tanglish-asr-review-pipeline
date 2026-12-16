@@ -11,7 +11,7 @@ source parquet → WAV + JSON → Parakeet Tamil Kili transcript (GPU) → LLM c
 
 - **ASR:** [shrirajh/parakeet-tamil-kili](https://huggingface.co/shrirajh/parakeet-tamil-kili) (NeMo, Parakeet TDT 0.6B fine-tuned for Tamil)
 - **LLM clean-up:** writes English words that the ASR put in Tamil script in English, fixes clear Tamil spelling
-  mistakes and adds punctuation (Gemini API or a local Ollama model)
+  mistakes and adds punctuation (Gemini, Groq or a local Ollama model, with automatic fallback)
 - **Review:** Label Studio, every clip listened to and corrected by a person
 - **Output:** parquet files ready for Hugging Face, plus a NeMo training manifest
 
@@ -54,31 +54,107 @@ One source parquet file goes through these steps. Every step reads and adds to t
 
 ## Step by step: one source file from start to finish
 
+Each stage below processes one source file. Replace `<file>` with its name without `.parquet`, for example
+`mydata-00001-of-00097`. If you leave out `--parquet`, the stage runs on every parquet in `data/input_parquet/`.
+When a stage finishes, check its log line (counts, hours of audio, file sizes) before going to the next one.
+
+### Stage 0 – Set up the session
+
 ```bash
-# 0. every session: the environment (LLM keys are read from .env automatically)
 cd ~/projects/Parakeet_Tamil_Kili
 source parakeet-tamil-kili/.venv/bin/activate
-
-# 1. put the source file in the project
-cp /path/to/mydata-00001-of-00097.parquet data/input_parquet/
-
-# 2. extract + transcribe + LLM fix + Label Studio import file  (or run them one by one, see "Run")
-python pipeline.py
-
-# 3. review: start Label Studio in a second terminal, open http://localhost:8080
-bash labelstudio/start_labelstudio.sh
-#    import data/labelstudio_import/tanglish-dataset_mydata-00001-of-00097.json, review every clip, Export -> JSON
-
-# 4. build the final dataset from the export
-cp ~/.local/share/label-studio/export/<newest export>.json data/labelstudio_export/
-python pipeline.py dataset
-#    -> data/dataset/mydata-000002-of-000194.parquet, mydata-000003-of-000194.parquet
-
-# 5. upload the parquet files to the Hugging Face dataset repo (see "Final dataset")
+cp /path/to/<file>.parquet data/input_parquet/
 ```
 
-When a step finishes, its log line tells you what happened (counts, hours of audio, file sizes); check it before
-going to the next step.
+- **What it does:** opens the project, activates the environment (LLM keys are read from `.env` automatically)
+  and puts the source file where the pipeline looks for it.
+- **Check:** `ls data/input_parquet/` lists the file.
+
+### Stage 1 – Extract the audio
+
+```bash
+python pipeline.py extract --parquet data/input_parquet/<file>.parquet
+```
+
+- **What it does:** writes one WAV per row (16 kHz mono) and creates the metadata JSON that every later stage
+  reads and updates.
+- **Output:** `data/audio/<file>/<id>.wav` and `data/metadata/<file>.json`.
+- **Check:** the number of clips in the log matches the rows in the parquet.
+
+### Stage 2 – Transcribe with Parakeet
+
+```bash
+python pipeline.py transcribe --parquet data/input_parquet/<file>.parquet
+```
+
+- **What it does:** runs the Parakeet Tamil model on the GPU and stores the raw transcript of each clip.
+- **Output:** the `transcript` field in `data/metadata/<file>.json`.
+- **Check:** the log reports no clips left without a transcript. Lower `--batch-size` if the GPU runs out of
+  memory.
+
+### Stage 3 – Clean up with the LLM
+
+```bash
+python pipeline.py fix --parquet data/input_parquet/<file>.parquet
+```
+
+- **What it does:** sends the raw transcripts to the LLM, which writes English words in English and fixes
+  Tamil spelling and punctuation. Each answer is checked; one that changed too much is not used. See
+  [LLM fallback chain](#llm-fallback-chain) for how the model is chosen.
+- **Output:** `fixed_transcript` and `fix_status` (`ok` / `fallback` / `error`) in `data/metadata/<file>.json`.
+- **Check:** the `fix status` line in the log. Clips marked `error` are retried when you run the stage again;
+  clips marked `fallback` start from the raw text in Label Studio.
+
+### Stage 4 – Build the Label Studio import file
+
+```bash
+python pipeline.py labelstudio --parquet data/input_parquet/<file>.parquet
+```
+
+- **What it does:** turns the metadata into Label Studio tasks, each pre-filled with the cleaned text (or the
+  raw text where the LLM fell back). Clips already reviewed are left out.
+- **Output:** `data/labelstudio_import/tanglish-dataset_<file>.json` - the file you upload to Label Studio.
+  From Windows it is at `\\wsl.localhost\Ubuntu\home\<user>\projects\Parakeet_Tamil_Kili\data\labelstudio_import\`.
+- **Check:** the log line `N Label Studio tasks, M pre-filled with the LLM text`.
+
+### Stage 5 – Review in Label Studio
+
+```bash
+bash labelstudio/start_labelstudio.sh          # in a second terminal; then open http://localhost:8080
+```
+
+- **What it does:** you listen to every clip, correct the text and mark it **correct / corrected / reject**.
+- **Set up the project once:** create a project, paste `labelstudio/label_config.xml` as the labeling
+  interface, add the local-files storage and import the file from stage 4. The exact clicks are in
+  [Label Studio review](#label-studio-review).
+- **Tip:** filter the `llm` column on `fallback` and `error` to find the clips that start from the raw text.
+
+### Stage 6 – Export the review
+
+- **What it does:** in the project, **Export → JSON**, then save the file into `data/labelstudio_export/`
+  (Label Studio also keeps a copy in `~/.local/share/label-studio/export/`).
+- **Output:** `data/labelstudio_export/project-<n>-at-<date>.json`.
+- **Check:** you can export part-way through the review; unreviewed clips are simply left out of the dataset.
+
+### Stage 7 – Build the dataset
+
+```bash
+python pipeline.py dataset --parquet data/input_parquet/<file>.parquet
+python pipeline.py dataset --parquet data/input_parquet/<file>.parquet --export data/labelstudio_export/<export>.json
+```
+
+- **What it does:** copies the reviewed text back into the metadata JSON and builds the final dataset from the
+  kept clips. Without `--export` it uses the newest file in `data/labelstudio_export/`.
+- **Output:** 2 parquet files in `data/dataset/` (see [Final dataset](#final-dataset) for the names), a NeMo
+  manifest in `data/dataset/<file>/manifest.jsonl` and a summary in `data/dataset/summary.json`.
+- **Check:** the log line `N reviews applied, M tasks not reviewed yet`, and the clip counts in `summary.json`.
+
+### Stage 8 – Upload to Hugging Face
+
+- **What it does:** uploads the parquet files to the dataset repo. The commands are in
+  [Final dataset](#final-dataset). Never upload `manifest.jsonl`: it contains local paths.
+
+**Shortcut:** `python pipeline.py --parquet data/input_parquet/<file>.parquet` runs stages 1–4 in one go.
 
 ## Results so far
 
@@ -207,25 +283,78 @@ python pipeline.py fix --eval                    # score raw vs LLM text against
 python pipeline.py fix --eval --backend ollama   # same with the local model
 ```
 
-**Fallback chain** (`config.yaml → codeswitch.chain`, default `[gemini, groq, ollama]`): every batch goes to the
-first backend that is still available. A provider can list several models (`gemini: models: [...]`); each model has
-its own daily quota, so each is its own step - e.g. gemini-3.8-flash → gemini-4-hydrogen → gemini-3.6-flash →
-groq qwen3.8-27b → local qwen3.5:4b.
-
-| Situation | What happens |
-|---|---|
-| 429 per-minute limit, 5xx, network error | wait and retry; when the retries are used up, the next backend answers this batch |
-| 429 daily quota (Gemini `PerDay`, Groq `per day`) | that backend is skipped for the rest of the run |
-| "Request too large" (Groq free tier) / HTTP 413 | no retries: the batch is split in half for the same backend (again if needed); a single clip that is still too large goes to the next backend (the local model) |
-| bad key, unknown model (other 4xx) | the run stops - fix `config.yaml` / `.env` |
-| every backend out of quota, or 3 batches in a row failed on all | the run stops; finished clips are saved, run again later |
-| a backend has no key in `.env` | it is left out of the chain (with a message) |
-
-`fix_model` in the metadata records which backend answered each clip.
-
 - Behaviour: edit `prompts/codeswitch.txt` (no code change). Models and order: `config.yaml → codeswitch`.
 - `--eval` leaves the metadata alone and writes `data/eval/codeswitch_<parquet>_<model>.csv` (raw / LLM / reviewed).
 - Gemini free tier: requests are rate-limited, and Google may use the text you send. Use Ollama to keep data local.
+
+### LLM fallback chain
+
+Free LLM APIs run out of daily quota and are often overloaded (HTTP 503) or slow (timeouts). The fix stage therefore
+uses a **chain of models in order of preference** and moves down it when a model fails. It **stays on the model that
+works** and only re-checks a preferred model now and then, with one quick request, so a busy model does not slow down
+every batch.
+
+The chain is `config.yaml → codeswitch.chain` (default `[gemini, groq, ollama]`). A provider can list several models
+(`gemini: models: [...]`); each model has its own daily quota, so each one is a separate step:
+
+```
+gemini-3.8-flash → gemini-4-hydrogen → gemini-3.6-flash → groq qwen3.8-27b → ollama qwen3.5:4b (local)
+   preferred                                                                    last resort
+```
+
+A provider without a key in `.env` is left out of the chain (with a message). `fix_model` in the metadata records
+which model answered each clip.
+
+**How each batch picks a model**
+
+1. **Re-check preferred models.** A model earlier in the chain than the current one whose cooldown is over gets
+   **one quick request, no retries**. It answers → the run switches back to it. It fails → another cooldown.
+2. **The current model** (the one that answered the previous batch), with its normal retries.
+3. **The models after it**, in chain order.
+4. **Last resort:** if every remaining model is cooling down, they are all tried anyway, with full retries.
+
+Models whose daily quota is used up are never tried again in this run.
+
+**What happens on each error**
+
+| Error | Retries | Then |
+|---|---|---|
+| HTTP 429, per-minute limit | `retries` (waits for `Retry-After`, else 5 s, 10 s, 20 s …) | cooldown; the next model answers this batch |
+| HTTP 500 / 502 / 503 / 504, timeout, network error | `busy_retries` while another model is left; the last model in line uses `retries` | cooldown; the next model answers this batch |
+| HTTP 429, daily quota (Gemini `PerDay`, Groq `per day`, or `Retry-After` > 5 min) | none | model skipped for the rest of the run |
+| "Request too large" (Groq free tier) / HTTP 413 | none | batch split in half for the same model (again if needed); a single clip still too large goes to the next model |
+| No valid JSON in the answer | none | the next model answers this batch (no cooldown) |
+| Bad key, unknown model (other 4xx) | none | **the run stops** - fix `config.yaml` / `.env` |
+| Every model out of daily quota, or 3 batches in a row failed on all models | - | **the run stops**; finished clips are saved, run the same command later |
+
+**Settings** (`config.yaml → codeswitch`; per model inside `models:` overrides the provider value)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `chain` | `[gemini, groq, ollama]` | providers, in order of preference |
+| `<provider>.models` | - | that provider's models, in order of preference |
+| `retries` | 5 (Gemini models: 3, Ollama: 1) | retries on a per-minute 429; also on 5xx / timeouts for the last model in line |
+| `busy_retries` | 1 | retries on 5xx / timeouts while another model is left to fall back on |
+| `cooldown_sec` | 900 (15 min) | how long a failed model is skipped before it is re-checked |
+| `timeout_sec` | 180 (Gemini models: 60, Ollama: 600) | time limit for one request |
+| `min_interval_sec` | per provider (Gemini 6.5, Groq 2.5) | minimum gap between two requests to the same model (free-tier rate limits) |
+
+**Reading the log**
+
+| Log line | Meaning |
+|---|---|
+| `LLM chain: a -> b -> c` | the chain for this run, printed at the start |
+| `<model>: HTTP 503, waiting 5 s (...)` | a retry on the same model |
+| `<model>: unavailable (...) - not tried again for 15 min` | the model failed this batch and is on cooldown |
+| `now using <model>` | a later model answered; following batches start with it |
+| `<model>: still unavailable (...) - not tried again for 15 min` | the quick re-check of a preferred model failed |
+| `back to <model>` | the quick re-check succeeded; the run uses the preferred model again |
+| `<model>: daily quota used up - skipped for the rest of this run` | the model is out of quota until the next run |
+
+Cooldowns and used-up quotas are kept **only for the current run**. A new run starts again at the first model in
+the chain; if that model is still out of quota, the first batch finds out again and moves on.
+
+`--backend <name>` uses a single provider (its models still fall back to each other).
 
 ## Label Studio review
 

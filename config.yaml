@@ -37,6 +37,11 @@ codeswitch:                                 # stage "fix": LLM clean-up before r
                                             #   that is still too large is split in half automatically.
   temperature: 0
   timeout_sec: 180                          # per request
+  cooldown_sec: 900                         # a model that failed a batch (503 / timeouts / per-minute 429 after its
+                                            #   retries) is skipped this long; the run stays on the model that works
+                                            #   and then re-checks the preferred one with ONE quick request
+  busy_retries: 1                           # retries on 503 / timeouts while another model is left to fall back on
+                                            #   (the last model in line always gets its full `retries`)
   gemini:
     models:                                 # tried in this order - each model has its own free daily quota
       - {model: gemini-3.8-flash,  retries: 3, timeout_sec: 60}
