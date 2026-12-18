@@ -9,6 +9,9 @@
   <!-- One line of clip details: file name, duration, source columns (built in modules/labelstudio.py) -->
   <Text name="info" value="$info"/>
 
+  <!-- Only for clips in "manual_correction needed.txt": what to listen for (empty for every other clip) -->
+  <Text name="listen" value="$listen"/>
+
   <!-- The clip. Served by Label Studio's local file serving (labelstudio/start_labelstudio.sh) -->
   <Audio name="audio" value="$audio" hotkey="space" speed="true"/>
 

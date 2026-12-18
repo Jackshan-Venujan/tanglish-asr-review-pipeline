@@ -27,7 +27,8 @@ transcribe:
 
 # ---- stage 3: fix - the LLM that cleans the transcript before review ----
 codeswitch:                                 # stage "fix": LLM clean-up before review (modules/codeswitch.py)
-  chain: [gemini, groq, ollama]             # tried in this order (and each provider's models in their order): when
+  chain: [gemini, orcarouter, groq, gemma, ollama]
+                                            # tried in this order (and each provider's models in their order): when
                                             #   one runs out of daily quota (or is down), the next takes over.
                                             #   A provider without a key in .env is skipped.
                                             #   One backend only: chain: [gemini]  (or --backend on the command line)
@@ -50,13 +51,31 @@ codeswitch:                                 # stage "fix": LLM clean-up before r
 #      - {model: gemma-4-31b-it,    retries: 3, timeout_sec: 60}   # disabled: often overloaded (503), wastes time
     api_key_env: GEMINI_API_KEY             # the key itself goes in .env (see .env.example), never in this file
     min_interval_sec: 6.5                   # free tier is rate-limited per minute; 429s are retried anyway
+  orcarouter:                               # OrcaRouter, OpenAI-compatible (https://api.orcarouter.ai/v1)
+    model: deepseek/deepseek-v4.1-flash-1214-free   # free (rate-limited, HTTP 429 at the limit)
+    api_key_env: ORCAROUTER_API_KEY
+    min_interval_sec: 3.0                   # free tier is rate-limited; 429s are retried anyway
+    retries: 3
+    timeout_sec: 120                        # p95 time-to-first-token is ~10 s
+    extra_body: {reasoning_effort: low}     # least "thinking" it accepts (low | medium | high; no "none")
   groq:
-    model: qwen/qwen3.8-27b                 # CHECK the exact id: Groq console -> Models (or GET /openai/v1/models)
+    model: qwen/qwen3.8-27b                # CHECK the exact id: Groq console -> Models (or GET /openai/v1/models)
     api_key_env: GROQ_API_KEY
     min_interval_sec: 2.5                   # free tier is rate-limited per minute
     extra_body: {reasoning_effort: none}    # no "thinking" - it only slows this edit task down
+  gemma:                                    # local Gemma 4 12B (~23 GB GPU) served by gemma_server.py - start it
+    model: gemma-4-12B-it                   #   in its own venv first:  venvs/gemma/bin/python gemma_server.py
+    url: http://127.0.0.1:8790/v1/chat/completions
+    timeout_sec: 600                        # the first request also loads the model
+    retries: 1                              # server not running -> give up quickly, Ollama is next
+    thinking: "off"                         # "off"    answers straight away (~11 s per batch of 6) - default
+                                            # "budget" thinks for at most thinking_budget tokens, then must answer
+                                            #          (~1 min per batch of 6)
+                                            # "full"   thinks up to 8000 tokens - very slow (minutes per clip): run
+                                            #          with --batch-size 1
+    thinking_budget: 1000                   # thought tokens in "budget" mode
   ollama:
-    model: qwen3.5:4b                       # `ollama pull qwen3.5:4b` first; runs on this GPU (fix stage only)
+    model: qwen3.5:4b                      # `ollama pull qwen3.5:4b` first; runs on this GPU (fix stage only)
     url: http://localhost:11434/v1/chat/completions
     timeout_sec: 600                        # local model is slower than the cloud ones
     retries: 1                              # if Ollama is not running, give up quickly

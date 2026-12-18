@@ -6,6 +6,8 @@ Each task:
   data.auto_transcript  the raw Parakeet output (shown read-only, to see what the LLM changed)
   data.llm_transcript   the pre-filled text as plain text, so it can be read in the Data Manager table (not edited)
   data.llm              LLM result: ok / fallback / error / not run (also a Data Manager column)
+  data.listen           "LISTEN: <what is unclear>" for clips in "manual_correction needed.txt", else "" (shown
+                        above the audio; filter the Data Manager on it to do those clips first)
   data.<display field>  the review format below, shown in the task and as Data Manager columns (filter / sort)
   predictions[0]        the text to start from: the LLM text when it passed its checks, else the raw text
 
@@ -78,6 +80,7 @@ def build_tasks(metadata_path: str | Path, output_path: str | Path, root: str | 
             "llm_transcript": text or "",
             "auto_transcript": raw or "",
             "llm": r.get("fix_status") or "not run",
+            "listen": f"LISTEN: {r['manual_check']}" if r.get("manual_check") else "",
             "info": "  |  ".join(f"{k}: {v}" for k, v in shown.items()),
         }
         data.update(shown)

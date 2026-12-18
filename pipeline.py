@@ -6,7 +6,8 @@
   python pipeline.py fix                   # LLM: English words to English, Tamil typos, punctuation
   python pipeline.py fix --limit 30        # try it on the first 30 clips
   python pipeline.py fix --eval            # compare raw vs LLM text against clips you already reviewed
-  python pipeline.py fix --backend ollama  # only this backend (gemini | groq | ollama), no fallback chain
+  python pipeline.py fix --backend gemma --thinking budget   # local Gemma, thinking off | budget | full
+  python pipeline.py fix --backend ollama  # only this backend (gemini | orcarouter | groq | gemma | ollama), no fallback chain
   python pipeline.py labelstudio           # import file; clips already reviewed are left out
   python pipeline.py dataset               # stage 5, after review: newest export in data/labelstudio_export/
   python pipeline.py dataset --export data/labelstudio_export/project-1.json
@@ -72,13 +73,16 @@ def stage_fix(cfg, parquets, args):
     elif args.eval:
         chain = c.get("chain") or [c.get("backend", "gemini")]
         c["chain"] = [chain] if isinstance(chain, str) else list(chain)[:1]  # score one model; others: --backend
+    if args.thinking:  # local Gemma only (gemma_server.py)
+        c["gemma"] = {**(c.get("gemma") or {}), "thinking": args.thinking}
+    batch_size = args.batch_size or c.get("batch_size", 15)
     llm = LLM(c, cfg["root"])
     for js in _existing_jsons(cfg, parquets, "fix"):
         print(f"[3/4 fix{' --eval' if args.eval else ''}] {js}  ({llm.name})")
         if args.eval:
-            evaluate(llm, js, cfg["root"] / "data" / "eval", batch_size=c.get("batch_size", 15))
+            evaluate(llm, js, cfg["root"] / "data" / "eval", batch_size=batch_size)
         else:
-            fix_json(llm, js, batch_size=c.get("batch_size", 15), limit=args.limit, overwrite=args.overwrite)
+            fix_json(llm, js, batch_size=batch_size, limit=args.limit, overwrite=args.overwrite)
 
 
 def stage_labelstudio(cfg, parquets, args):
@@ -140,11 +144,14 @@ def main():
     ap.add_argument("--config", default=str(Path(__file__).with_name("config.yaml")))
     ap.add_argument("--parquet", help="a .parquet file or folder (overrides paths.input_parquet)")
     ap.add_argument("--limit", type=int, help="extract / fix only the first N rows of each parquet (for testing)")
-    ap.add_argument("--backend", choices=("gemini", "groq", "ollama"),
+    ap.add_argument("--backend", choices=("gemini", "orcarouter", "groq", "gemma", "ollama"),
                     help="fix stage: use only this backend instead of the codeswitch.chain fallback order")
     ap.add_argument("--eval", action="store_true",
                     help="fix stage: score raw vs LLM text against the clips already reviewed (metadata untouched)")
-    ap.add_argument("--batch-size", type=int, help="override transcribe.batch_size")
+    ap.add_argument("--batch-size", type=int, help="override transcribe.batch_size (transcribe) or "
+                    "codeswitch.batch_size (fix: clips per LLM request)")
+    ap.add_argument("--thinking", choices=("off", "budget", "full"),
+                    help="fix stage, local Gemma: override codeswitch.gemma.thinking")
     ap.add_argument("--overwrite", action="store_true",
                     help="redo work already done (re-write WAVs / re-transcribe / re-run the LLM)")
     ap.add_argument("--export", help="dataset stage: Label Studio export JSON (default: newest in export dir)")

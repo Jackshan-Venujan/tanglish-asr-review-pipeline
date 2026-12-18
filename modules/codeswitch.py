@@ -20,6 +20,8 @@ them in order of preference; when one runs out of daily quota (or is down) the n
 the preferred one is re-checked with one quick request after a cooldown (see class LLM):
   gemini   Google AI Studio, key in .env as GEMINI_API_KEY
   groq     Groq cloud, key in .env as GROQ_API_KEY
+  orcarouter  OrcaRouter (e.g. DeepSeek V4.1 Flash, free tier), key in .env as ORCAROUTER_API_KEY
+  gemma    local Gemma 4 12B on this GPU via gemma_server.py (start it first, see that file)
   ollama   local server on this machine, e.g. `ollama pull qwen3.5:4b`
 Keys are read from <project root>/.env (a key exported in the terminal wins).
 
@@ -50,6 +52,10 @@ BACKENDS = {
                "model": "gemini-2.5-flash", "api_key_env": "GEMINI_API_KEY", "min_interval_sec": 6.5},
     "groq": {"url": "https://api.groq.com/openai/v1/chat/completions",
              "model": None, "api_key_env": "GROQ_API_KEY", "min_interval_sec": 2.0},
+    "orcarouter": {"url": "https://api.orcarouter.ai/v1/chat/completions",
+                   "model": None, "api_key_env": "ORCAROUTER_API_KEY", "min_interval_sec": 3.0},
+    "gemma": {"url": "http://127.0.0.1:8790/v1/chat/completions",  # gemma_server.py (own venv: venvs/gemma)
+              "model": "gemma-4-12B-it", "api_key_env": None, "min_interval_sec": 0, "retries": 1},
     "ollama": {"url": "http://localhost:11434/v1/chat/completions",
                "model": "qwen3.5:4b", "api_key_env": None, "min_interval_sec": 0, "retries": 1},
 }
@@ -134,14 +140,21 @@ class _Backend:
         self.retries = base.get("retries", cfg.get("retries", 5))
         # retries on 5xx / timeouts while another backend is still left to try (waiting rarely helps an overload)
         self.busy_retries = base.get("busy_retries", cfg.get("busy_retries", 1))
-        self.extra = base.get("extra_body") or {}
+        self.extra = dict(base.get("extra_body") or {})
+        if base.get("thinking") is not None:  # gemma_server.py: off | budget | full (YAML reads a bare off as false)
+            mode = base["thinking"]
+            self.extra["thinking"] = "off" if mode is False else str(mode).lower()
+            if base.get("thinking_budget"):
+                self.extra["thinking_budget"] = int(base["thinking_budget"])
         self.exhausted = False  # daily quota used up: skipped for the rest of this run
         self.cooldown_until = 0.0  # overloaded / down: skipped until this time.time()
         self.last = 0.0
 
     @property
     def name(self) -> str:
-        return f"{self.kind}/{self.model}"
+        # Gemma's thinking mode is part of the name: fix_model records it, and --eval keeps one cache per mode
+        mode = self.extra.get("thinking")
+        return f"{self.kind}/{self.model}" + (f"+{mode}" if mode and mode != "off" else "")
 
 
 class LLM:
@@ -276,6 +289,8 @@ class LLM:
                 retry_after = _seconds(e.headers.get("Retry-After"))
                 if e.code == 413 or "request too large" in detail.lower():  # waiting never helps: no retries
                     raise _Unavailable(f"HTTP {e.code} request too large", too_large=True) from None
+                if e.code == 402:  # paid API out of credit: like a used-up quota, the next backend takes over
+                    raise _Unavailable(f"HTTP 402 out of credit ({short})", daily=True) from None
                 if e.code == 429 and (DAILY_QUOTA.search(detail) or (retry_after or 0) > LONG_WAIT_SEC):
                     raise _Unavailable(f"HTTP 429 daily quota ({short})", daily=True) from None
                 if e.code in (429, 500, 502, 503, 504):
@@ -297,7 +312,9 @@ class LLM:
                     time.sleep(delay)
                     delay = min(delay * 2, 120)
                     continue
-                hint = " (is Ollama running? `ollama serve`)" if b.kind == "ollama" else ""
+                hint = {"ollama": " (is Ollama running? `ollama serve`)",
+                        "gemma": " (is gemma_server.py running? `venvs/gemma/bin/python gemma_server.py`)"
+                        }.get(b.kind, "")
                 raise _Unavailable(f"{e}{hint}", busy=True) from None
 
 
