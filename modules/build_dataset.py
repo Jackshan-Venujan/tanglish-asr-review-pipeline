@@ -1,4 +1,4 @@
-"""Stage 4 - Label Studio export -> reviewed fields in the metadata JSON -> the new dataset.
+"""Stage 7 - Label Studio export -> reviewed fields in the metadata JSON -> the new dataset.
 
 Input: an export from Label Studio (Export > "JSON" or "JSON-MIN") placed in data/labelstudio_export/.
 
@@ -19,6 +19,7 @@ Parquet naming: every source file <prefix>-<i>-of-<n>.parquet is split into exac
 equal size, numbered as one series over all sources with 6 digits:
      part k of source i  ->  <prefix>-{i * parts + k:06d}-of-{n * parts:06d}.parquet
 e.g. mydata-00001-of-00097 -> mydata-000002-of-000194, mydata-000003-of-000194.
+<prefix> is config.yaml dataset.name_prefix (e.g. tanglish_train); when unset, the source file's own prefix.
 A part over `max_parquet_mb` stops the build with an error. Each build replaces only that source's own parts.
 """
 from __future__ import annotations
@@ -108,13 +109,17 @@ def apply_export(export_path: str | Path, metadata_path: str | Path) -> dict:
 SOURCE_NAME = re.compile(r"^(?P<prefix>.+)-(?P<index>\d+)-of-(?P<total>\d+)$")
 
 
-def part_names(stem: str, parts: int) -> list[str]:
-    """Source stem (mydata-00001-of-00097) -> its output parquet names, numbered across all sources."""
+def part_names(stem: str, parts: int, prefix: str | None = None) -> list[str]:
+    """Source stem (mydata-00001-of-00097) -> its output parquet names, numbered across all sources.
+
+    `prefix` replaces the source's prefix (e.g. "tanglish_train" -> tanglish_train-000002-of-000194.parquet).
+    """
     m = SOURCE_NAME.match(stem)
     if not m:
         raise ValueError(f"{stem}: source parquet name must look like <prefix>-00001-of-00097 to number the parts")
     i, n = int(m["index"]), int(m["total"])
-    return [f"{m['prefix']}-{i * parts + k:06d}-of-{n * parts:06d}.parquet" for k in range(parts)]
+    prefix = prefix or m["prefix"]
+    return [f"{prefix}-{i * parts + k:06d}-of-{n * parts:06d}.parquet" for k in range(parts)]
 
 
 def _split(records: list[dict], sizes: list[int], parts: int) -> list[list[dict]]:
@@ -188,11 +193,12 @@ def _schema(records: list[dict], columns: list[str], created_by: str | None) -> 
 
 def build_dataset(metadata_path: str | Path, dataset_dir: str | Path, root: str | Path,
                   rows_per_group: int = 64, parts_per_file: int = 2, max_parquet_mb: float = 400,
-                  columns: list[str] | None = None, created_by: str | None = None) -> dict:
+                  columns: list[str] | None = None, created_by: str | None = None,
+                  name_prefix: str | None = None) -> dict:
     """Write manifest.jsonl + the source's `parts_per_file` parquet parts for reviewed, non-rejected records."""
     metadata_path, root, dataset_dir = Path(metadata_path), Path(root), Path(dataset_dir)
     stem = metadata_path.stem
-    names = part_names(stem, parts_per_file)
+    names = part_names(stem, parts_per_file, name_prefix)
     out_dir = dataset_dir / stem
     out_dir.mkdir(parents=True, exist_ok=True)
     records = read_json(metadata_path)

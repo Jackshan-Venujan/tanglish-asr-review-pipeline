@@ -1,5 +1,7 @@
 """Source parquet -> WAV + JSON -> Parakeet transcripts -> LLM clean-up -> Label Studio review -> new dataset.
 
+  python pipeline.py download              # stage 0: next source parquet from Hugging Face -> data/input_parquet/
+  python pipeline.py next                  # download the next file, then run stages 1-4 on it
   python pipeline.py                       # stages 1-4: extract, transcribe, fix, labelstudio (every parquet)
   python pipeline.py extract --limit 20    # one stage only (quick test on the first 20 rows)
   python pipeline.py transcribe
@@ -9,7 +11,7 @@
   python pipeline.py fix --backend gemma --thinking budget   # local Gemma, thinking off | budget | full
   python pipeline.py fix --backend ollama  # only this backend (gemini | orcarouter | groq | gemma | ollama), no fallback chain
   python pipeline.py labelstudio           # import file; clips already reviewed are left out
-  python pipeline.py dataset               # stage 5, after review: newest export in data/labelstudio_export/
+  python pipeline.py dataset               # stage 7, after review: newest export in data/labelstudio_export/
   python pipeline.py dataset --export data/labelstudio_export/project-1.json
 
 Every stage reads and updates the same JSON (data/metadata/<parquet stem>.json) and can be re-run safely:
@@ -33,6 +35,18 @@ from modules.config import load_config
 from modules.extract_parquet import extract_parquet, list_parquets, metadata_path_for
 
 STAGES = ("extract", "transcribe", "fix", "labelstudio")
+
+
+def stage_download(cfg) -> Path | None:
+    """0. The next file of the Hugging Face series -> data/input_parquet/. Remembers the last one in a state file.
+    Not part of 'all': re-running 'all' to continue interrupted work must not fetch another file."""
+    from modules.codeswitch import load_dotenv
+    from modules.download import download_next
+
+    load_dotenv(cfg["root"] / ".env")  # HF_TOKEN
+    print("[0 download]")
+    target = Path(cfg["paths"]["input_parquet"])
+    return download_next(cfg["download"], target.parent if target.suffix == ".parquet" else target, cfg["root"])
 
 
 def stage_extract(cfg, parquets, args):
@@ -100,13 +114,13 @@ def stage_labelstudio(cfg, parquets, args):
 
 
 def stage_dataset(cfg, parquets, args):
-    """5. Label Studio export -> reviews copied into the metadata JSON -> final parquet parts + NeMo manifest.
+    """7. Label Studio export -> reviews copied into the metadata JSON -> final parquet parts + NeMo manifest.
     Not part of 'all': it needs the human review to be done (or partly done) first."""
     from modules.build_dataset import apply_export, build_dataset, write_summary
 
     p = cfg["paths"]
     export = Path(args.export) if args.export else _newest(p["labelstudio_export_dir"])
-    print(f"[5 dataset] export: {export}")
+    print(f"[7 dataset] export: {export}")
     results = {"export": str(export), "built_at": time.strftime("%Y-%m-%d %H:%M:%S"), "files": {}}
     for js in _existing_jsons(cfg, parquets, "dataset"):
         stats = apply_export(export, js)
@@ -114,7 +128,8 @@ def stage_dataset(cfg, parquets, args):
         d = cfg.get("dataset", {})
         results["files"][js.stem] = {"review": stats, "dataset": build_dataset(
             js, p["dataset_dir"], cfg["root"], parts_per_file=d.get("parts_per_file", 2),
-            max_parquet_mb=d.get("max_parquet_mb", 400), columns=d.get("columns"), created_by=d.get("created_by"))}
+            max_parquet_mb=d.get("max_parquet_mb", 400), columns=d.get("columns"), created_by=d.get("created_by"),
+            name_prefix=d.get("name_prefix"))}
     write_summary(p["dataset_dir"], results)
 
 
@@ -139,8 +154,9 @@ def _newest(folder: Path) -> Path:
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
-    ap.add_argument("stage", nargs="?", default="all", choices=("all", *STAGES, "dataset"),
-                    help="'all' = extract + transcribe + fix + labelstudio (default)")
+    ap.add_argument("stage", nargs="?", default="all", choices=("all", "download", "next", *STAGES, "dataset"),
+                    help="'all' = extract + transcribe + fix + labelstudio (default); "
+                         "'next' = download the next source file, then 'all' on it")
     ap.add_argument("--config", default=str(Path(__file__).with_name("config.yaml")))
     ap.add_argument("--parquet", help="a .parquet file or folder (overrides paths.input_parquet)")
     ap.add_argument("--limit", type=int, help="extract / fix only the first N rows of each parquet (for testing)")
@@ -158,13 +174,21 @@ def main():
     args = ap.parse_args()
 
     cfg = load_config(args.config)
+    if args.stage in ("download", "next"):
+        if args.parquet:
+            ap.error(f"--parquet cannot be used with '{args.stage}' (it always takes the next file)")
+        new = stage_download(cfg)
+        if args.stage == "download" or new is None:
+            return
+        args.parquet = str(new)
+        print(f"if this run is interrupted, continue with: python pipeline.py --parquet {new}")
     parquets = list_parquets(args.parquet or cfg["paths"]["input_parquet"])
     print(f"project root: {cfg['root']}\nparquet files: {len(parquets)}")
 
     run = {"extract": stage_extract, "transcribe": stage_transcribe, "fix": stage_fix, "labelstudio": stage_labelstudio,
            "dataset": stage_dataset}
     t0 = time.time()
-    for name in (STAGES if args.stage == "all" else (args.stage,)):
+    for name in (STAGES if args.stage in ("all", "next") else (args.stage,)):
         run[name](cfg, parquets, args)
     print(f"done in {(time.time() - t0) / 60:.1f} min")
 

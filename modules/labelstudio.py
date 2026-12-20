@@ -2,7 +2,7 @@
 
 Each task:
   data.audio            "/data/local-files/?d=<path relative to document_root>"  (Label Studio local file serving)
-  data.record_id        links the reviewed task back to the metadata JSON in stage 5
+  data.record_id        links the reviewed task back to the metadata JSON in stage 7
   data.auto_transcript  the raw Parakeet output (shown read-only, to see what the LLM changed)
   data.llm_transcript   the pre-filled text as plain text, so it can be read in the Data Manager table (not edited)
   data.llm              LLM result: ok / fallback / error / not run (also a Data Manager column)

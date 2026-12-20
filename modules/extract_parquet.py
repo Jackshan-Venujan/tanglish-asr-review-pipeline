@@ -26,7 +26,7 @@ from tqdm import tqdm
 
 from .jsonio import read_json, rel_path, write_json
 
-# Fields written by later stages (2 transcribe, 3 fix, 5 dataset): copied over from the existing JSON when stage 1
+# Fields written by later stages (2 transcribe, 3 fix, 7 dataset): copied over from the existing JSON when stage 1
 # is re-run, so re-extracting never throws away transcripts, LLM results or reviews.
 LATER_STAGE_FIELDS = ("transcript", "transcript_model",
                       "fixed_transcript", "fix_status", "fix_note", "fix_candidate", "fix_model",

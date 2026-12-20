@@ -10,6 +10,15 @@ paths:
   labelstudio_export_dir: data/labelstudio_export
   dataset_dir: data/dataset                 # reviewed dataset (manifest.jsonl + parquet)
 
+# ---- stage 0: download - the next source parquet from Hugging Face (python pipeline.py download | next) ----
+download:
+  repo: zhagaramlabs/tamil-conversational-speech
+  path_in_repo: data/tanglish/train-{index}-of-{total}.parquet
+  save_as: zhagaram_train-{index}-of-{total}.parquet    # name in paths.input_parquet
+  total: 97                                 # files in the series: 00000 ... 00096
+  start_index: 4                            # first file to download; used only while state_file does not exist
+  state_file: data/download_state.json      # remembers the last downloaded file; edit last_index to jump
+
 # ---- stage 1: extract - which columns of the source parquet hold the audio and the id ----
 extract:
   audio_column: audio                       # struct<bytes, path> column holding the audio
@@ -81,10 +90,12 @@ codeswitch:                                 # stage "fix": LLM clean-up before r
     retries: 1                              # if Ollama is not running, give up quickly
     extra_body: {reasoning_effort: none}    # no "thinking"
 
-# ---- stage 5: dataset - the final parquet files ----
+# ---- stage 7: dataset - the final parquet files ----
 dataset:
+  name_prefix: tanglish_train               # output file names: tanglish_train-NNNNNN-of-000194.parquet
+                                            #   (remove it to keep the source file's prefix)
   parts_per_file: 2                         # each source parquet -> 2 output files, numbered across all sources:
-                                            #   mydata-00001-of-00097 -> mydata-000002/000003-of-000194
+                                            #   zhagaram_train-00003-of-00097 -> tanglish_train-000006/000007-of-000194
   max_parquet_mb: 400                       # safety limit: the build stops if a part would be larger
   created_by: G.S.Jackshan Venujan          # hidden file metadata in every parquet (not a column)
   columns:                                  # final parquet columns, in this order. Special names:

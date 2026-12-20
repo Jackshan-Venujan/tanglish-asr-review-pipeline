@@ -6,7 +6,7 @@
 Turns a parquet speech dataset into a **human-reviewed Tamil / Tanglish transcript dataset**:
 
 ```
-source parquet → WAV + JSON → Parakeet Tamil Kili transcript (GPU) → LLM clean-up → Label Studio review → final parquet
+download → WAV + JSON → Parakeet Tamil Kili transcript (GPU) → LLM clean-up → Label Studio review → final parquet
 ```
 
 - **ASR:** [shrirajh/parakeet-tamil-kili](https://huggingface.co/shrirajh/parakeet-tamil-kili) (NeMo, Parakeet TDT 0.6B fine-tuned for Tamil)
@@ -36,11 +36,12 @@ Why each part is there:
 
 ## How it works – the pipeline
 
-One source parquet file goes through these steps. Every step reads and adds to the same metadata JSON
-(`data/metadata/<parquet>.json`), so any step can be re-run, and an interrupted step just continues.
+One source parquet file goes through these stages. From stage 1 on, every stage reads and adds to the same metadata JSON
+(`data/metadata/<parquet>.json`), so any stage can be re-run, and an interrupted stage just continues.
 
-| # | Step | Command | Done by | Input → output |
+| Stage | Step | Command | Done by | Input → output |
 |---|---|---|---|---|
+| 0 | **Download** | `python pipeline.py download` | CPU | next source parquet from Hugging Face → `data/input_parquet/` |
 | 1 | **Extract** | `python pipeline.py extract` | CPU | source parquet → one WAV per row (16 kHz mono) + metadata JSON |
 | 2 | **Transcribe** | `python pipeline.py transcribe` | GPU (Parakeet) | WAV → raw transcript |
 | 3 | **LLM fix** | `python pipeline.py fix` | LLM (Gemini → DeepSeek → Groq → local Gemma → local Ollama) | raw transcript → cleaned transcript (checked; falls back to raw if the LLM changed too much) |
@@ -50,25 +51,64 @@ One source parquet file goes through these steps. Every step reads and adds to t
 | 7 | **Build dataset** | `python pipeline.py dataset` | CPU | export → final parquet files (2 per source) + NeMo manifest |
 | 8 | **Upload** | `hf upload …` | a person | parquet files → Hugging Face dataset repo |
 
-`python pipeline.py` with no stage runs steps 1–4 in one go. Steps 5–8 need a person.
+Stages 5–8 need a person. The same stage numbers are used everywhere in this file.
+
+### Which command to run
+
+| Command | Stages | Use it to |
+|---|---|---|
+| `python pipeline.py next` | 0–4 | **start the next source file**: downloads one file, then prepares it for review |
+| `python pipeline.py --parquet data/input_parquet/<file>.parquet` | 1–4 | **continue an interrupted file** (finished work is skipped) |
+| `python pipeline.py download` | 0 | only download the next file |
+| `python pipeline.py <stage> --parquet …` | one | run one stage: `extract`, `transcribe`, `fix`, `labelstudio` or `dataset` |
+| `python pipeline.py` | 1–4 | run on **every** parquet in `data/input_parquet/` |
+
+### Routine for each source file
+
+One source file at a time, whenever you want the next one:
+
+1. `python pipeline.py next` - downloads one file and runs stages 1–4 on it, then stops.
+2. If it stopped part-way (LLM quota, Ctrl+C), continue **that file** with `--parquet` as in the table. Don't run
+   `next` again: once the download is finished, `next` moves on to the following file.
+3. Review in Label Studio and export the result (stages 5–6).
+4. `python pipeline.py dataset --parquet data/input_parquet/<file>.parquet` (stage 7).
+5. Upload the new parquet files (stage 8).
 
 ## Step by step: one source file from start to finish
 
 Each stage below processes one source file. Replace `<file>` with its name without `.parquet`, for example
-`mydata-00001-of-00097`. If you leave out `--parquet`, the stage runs on every parquet in `data/input_parquet/`.
-When a stage finishes, check its log line (counts, hours of audio, file sizes) before going to the next one.
+`zhagaram_train-00004-of-00097`. If you leave out `--parquet`, the stage runs on every parquet in
+`data/input_parquet/`. When a stage finishes, check its log line (counts, hours of audio, file sizes) before going to
+the next one.
 
-### Stage 0 – Set up the session
+### Before you start
 
 ```bash
-cd ~/projects/Parakeet_Tamil_Kili
+cd ~/projects/Parakeet_Tamil_Kili                  # your project folder
 source parakeet-tamil-kili/.venv/bin/activate
-cp /path/to/<file>.parquet data/input_parquet/
 ```
 
-- **What it does:** opens the project, activates the environment (LLM keys are read from `.env` automatically)
-  and puts the source file where the pipeline looks for it.
-- **Check:** `ls data/input_parquet/` lists the file.
+Do this in every new terminal. Keys and tokens are read from `.env` automatically.
+
+### Stage 0 – Download the next source file
+
+```bash
+python pipeline.py download                        # only download
+python pipeline.py next                            # or: download, then stages 1-4 on that file
+```
+
+- **What it does:** downloads **one** file per run from
+  [zhagaramlabs/tamil-conversational-speech](https://huggingface.co/datasets/zhagaramlabs/tamil-conversational-speech)
+  (`data/tanglish/`, about 700 MB each).
+- **Output:** `data/input_parquet/zhagaram_train-NNNNN-of-00097.parquet`.
+- **Access (once):** the dataset is gated. Accept its terms on its Hugging Face page, then put a token of that same
+  account in `.env` as `HF_TOKEN=hf_...` (a fine-grained token needs read access to gated repos).
+- **Which file is next:** `data/download_state.json` remembers the last finished file and each run takes the next
+  number. The first run takes `start_index` (`00004`); the last file is `00096`, because the series starts at `00000`.
+  A failed download is tried again on the next run. To jump, edit `last_index` (the next run takes `last_index` + 1).
+- **Settings:** `config.yaml → download` (repo, file names, first file).
+- **Your own file instead:** `cp /path/to/<prefix>-NNNNN-of-NNNNN.parquet data/input_parquet/`.
+- **Check:** `ls -lh data/input_parquet/` lists the file.
 
 ### Stage 1 – Extract the audio
 
@@ -124,21 +164,31 @@ python pipeline.py labelstudio --parquet data/input_parquet/<file>.parquet
 ### Stage 5 – Review in Label Studio
 
 ```bash
-LS_BIN=../venvs/labelstudio/bin/label-studio bash labelstudio/start_labelstudio.sh    # in a second terminal; then open http://localhost:8080
+# second terminal (or tmux): start Label Studio, then open http://localhost:8090
+PORT=8090 LS_BIN=../venvs/labelstudio/bin/label-studio bash labelstudio/start_labelstudio.sh
+# first terminal: create the project and import the tasks of this file
+python3 labelstudio/ls_upload.py <part>            # e.g. 00004; no argument = every import file
 ```
 
 - **What it does:** you listen to every clip, correct the text and mark it **correct / corrected / reject**.
-- **Set up the project once:** create a project, paste `labelstudio/label_config.xml` as the labeling
-  interface, add the local-files storage and import the file from stage 4. The exact clicks are in
+- **Project setup:** `ls_upload.py` does all of it (labeling interface, audio storage, tasks, pre-filled text). It needs
+  `LABEL_STUDIO_TOKEN` and `LABEL_STUDIO_URL=http://localhost:8090` in `.env`. To do it by hand, see
   [Label Studio review](#label-studio-review).
 - **Tip:** filter the `llm` column on `fallback` and `error` to find the clips that start from the raw text.
 
 ### Stage 6 – Export the review
 
-- **What it does:** in the project, **Export → JSON**, then save the file into `data/labelstudio_export/`
-  (Label Studio also keeps a copy in `~/.local/share/label-studio/export/`).
+In the project: **Export → JSON**. If the browser runs on your laptop and the project on a server (HPC), copy the file
+over **from the laptop** (Windows PowerShell, not the VS Code terminal):
+
+```powershell
+scp -C "C:\Users\<you>\Downloads\<export>.json" <ssh-host>:<project folder>/data/labelstudio_export/
+```
+
+- **`<ssh-host>`:** the `Host` name in the laptop's `~/.ssh/config`, the same one VS Code uses.
 - **Output:** `data/labelstudio_export/project-<n>-at-<date>.json`.
-- **Check:** you can export part-way through the review; unreviewed clips are simply left out of the dataset.
+- **Check:** `ls -lt data/labelstudio_export/` shows the new file on top. You can export part-way through the review;
+  unreviewed clips are simply left out of the dataset.
 
 ### Stage 7 – Build the dataset
 
@@ -155,10 +205,17 @@ python pipeline.py dataset --parquet data/input_parquet/<file>.parquet --export 
 
 ### Stage 8 – Upload to Hugging Face
 
-- **What it does:** uploads the parquet files to the dataset repo. The commands are in
-  [Final dataset](#final-dataset). Never upload `manifest.jsonl`: it contains local paths.
+```bash
+set -a; source .env; set +a                        # gives HF_TOKEN to the hf command (it does not read .env itself)
+hf auth whoami                                     # shows your account
+hf upload <user>/<repo> data/dataset . --repo-type dataset --include "tanglish_train-*.parquet"
+```
 
-**Shortcut:** `python pipeline.py --parquet data/input_parquet/<file>.parquet` runs stages 1–4 in one go.
+- **What it does:** uploads the final parquet files to the top level of the dataset repo (replace `.` with a folder
+  name to put them there). Files with the same name are replaced. For a second repo, run it again with that name.
+- **Token:** `HF_TOKEN` needs **write** access to the repo.
+- **Never upload** `manifest.jsonl`: it contains local paths. The `--include` above leaves it out.
+- **Check:** the files are listed on the repo's **Files** tab.
 
 ## Results so far
 
@@ -199,9 +256,10 @@ uv pip install -r requirements.txt
 uv venv ../venvs/labelstudio --python 3.12           # Python 3.12 via uv (not the system python3)
 uv pip install --python ../venvs/labelstudio/bin/python "label-studio==1.23.2" "sentry-sdk==2.77.0"
 
-# 4. LLM keys for the fix stage: copy the template and put your keys in it
+# 4. keys and tokens: copy the template and put yours in it
 cp .env.example .env          # then edit .env:  GEMINI_API_KEY=...  ORCAROUTER_API_KEY=...  GROQ_API_KEY=...
-#    a provider without a key is simply left out; the order is set in config.yaml -> codeswitch.chain
+#    an LLM provider without a key is simply left out; the order is set in config.yaml -> codeswitch.chain
+#    HF_TOKEN=hf_...  Hugging Face token for the download (accept the source dataset's terms first, see stage 0)
 
 # 5. (optional) local Gemma 4 12B in its own venv - the kili venv's transformers is too old for it
 uv venv ../venvs/gemma --python 3.12
@@ -223,7 +281,7 @@ The model (~2.5 GB) downloads automatically from Hugging Face on the first trans
 
 ```bash
 cd ~/projects/Parakeet_Tamil_Kili
-source parakeet-tamil-kili/.venv/bin/activate     # LLM keys come from .env automatically
+source parakeet-tamil-kili/.venv/bin/activate     # keys and tokens come from .env automatically
 
 # in a second terminal, when running the fix stage with local Gemma:
 ../venvs/gemma/bin/python gemma_server.py         # leave it running; Ctrl+C when done
@@ -236,7 +294,11 @@ LS_BIN=../venvs/labelstudio/bin/label-studio bash labelstudio/start_labelstudio.
 ## Flow
 
 ```
-data/input_parquet/*.parquet                     your source parquet files (copied into the project)
+Hugging Face source dataset                      one file per run; data/download_state.json = the last one
+        │
+        │  0. download     modules/download.py
+        ▼
+data/input_parquet/*.parquet                     source parquet files (downloaded, or copied in by you)
         │
         │  1. extract      modules/extract_parquet.py
         ▼
@@ -255,16 +317,20 @@ data/metadata/<parquet>.json                     + fixed_transcript, fix_status 
         ▼
 data/labelstudio_import/tanglish-dataset_<parquet>.json   tasks pre-filled with the LLM text (raw text shown alongside);
         │                                        clips already reviewed are left out
-        │  manual review in Label Studio  →  Export JSON
+        │  5. review in Label Studio  →  6. Export JSON
         ▼
 data/labelstudio_export/<export>.json
         │
-        │  5. dataset      modules/build_dataset.py
+        │  7. dataset      modules/build_dataset.py
         ▼
 data/metadata/<parquet>.json                     + reviewed_transcript, review_status, reviewer, reviewed_at
 data/dataset/<prefix>-NNNNNN-of-TTTTTT.parquet   final dataset (see "Final dataset")
 data/dataset/<parquet>/manifest.jsonl            NeMo training manifest (local paths - do not publish)
 data/dataset/summary.json
+        │
+        │  8. hf upload    (only the parquet files)
+        ▼
+your Hugging Face dataset repo
 ```
 
 Everything under `data/` is git-ignored.
@@ -272,12 +338,10 @@ Everything under `data/` is git-ignored.
 ## Run
 
 ```bash
-# add a source file: copy it into the project (Linux filesystem). Name pattern: <prefix>-NNNNN-of-NNNNN.parquet
-cp /path/to/mydata-00000-of-00097.parquet data/input_parquet/
-
+python pipeline.py next            # download the next source file + stages 1-4 on it
 python pipeline.py --limit 16      # quick test on 16 clips
 python pipeline.py                 # stages 1-4 on every parquet in data/input_parquet
-python pipeline.py transcribe      # or one stage: extract | transcribe | fix | labelstudio | dataset
+python pipeline.py transcribe      # or one stage: download | extract | transcribe | fix | labelstudio | dataset
 python pipeline.py fix --backend gemma --thinking off --batch-size 6    # fix stage options: see "LLM clean-up"
 ```
 
@@ -592,12 +656,14 @@ Delete Project: it also removes the labeling interface, storage and prelabel set
 `python pipeline.py dataset` (newest export) or `python pipeline.py dataset --export data/labelstudio_export/<file>.json`
 
 **Files.** Each source file `<prefix>-NNNNN-of-TTTTT.parquet` becomes exactly 2 parts of about equal size, numbered as
-one series over all sources with 6 digits:
+one series over all sources with 6 digits and named with `config.yaml → dataset.name_prefix` (`tanglish_train`):
 
 ```
-mydata-00000-of-00097  ->  mydata-000000-of-000194.parquet, mydata-000001-of-000194.parquet
-mydata-00001-of-00097  ->  mydata-000002-of-000194.parquet, mydata-000003-of-000194.parquet
+zhagaram_train-00000-of-00097  ->  tanglish_train-000000-of-000194.parquet, tanglish_train-000001-of-000194.parquet
+zhagaram_train-00001-of-00097  ->  tanglish_train-000002-of-000194.parquet, tanglish_train-000003-of-000194.parquet
 ```
+
+Remove `name_prefix` to keep the source file's own prefix.
 
 Each build replaces only that source's own parts. The build stops (nothing written) if a part would exceed
 `dataset.max_parquet_mb` (400 MB); raise `dataset.parts_per_file` if that happens.
@@ -626,8 +692,8 @@ python -c "import pyarrow.parquet as pq; print(pq.read_schema('data/dataset/<fil
 (it contains local paths):
 
 ```bash
-pip install -U "huggingface_hub[hf_xet]" && hf auth login        # once, with a WRITE token
-cd data/dataset && hf upload <user>/<repo> . . --repo-type dataset --include "*.parquet"
+set -a; source .env; set +a                                      # HF_TOKEN with WRITE access to the repo
+hf upload <user>/<repo> data/dataset . --repo-type dataset --include "tanglish_train-*.parquet"
 ```
 
 ## Live transcriber
@@ -652,23 +718,24 @@ transcribe stage on a 6 GB GPU.
 | File | Role |
 |---|---|
 | `pipeline.py` | entry point; runs the stages |
-| `config.yaml` | paths, model, LLM, dataset columns, Label Studio document root |
+| `config.yaml` | paths, download source, model, LLM, dataset columns, Label Studio document root |
 | `requirements.txt` | Python packages and environment setup |
 | `LICENSE`, `NOTICE` | Apache-2.0 licence text; copyright and third-party notices |
-| `.env.example` | template for `.env` (API keys: Gemini, OrcaRouter, Groq; `.env` itself is git-ignored) |
+| `.env.example` | template for `.env` (LLM API keys, Label Studio token, Hugging Face token; `.env` itself is git-ignored) |
 | `check_env.py` | read-only environment check (`--load-model` also test-loads the model on the GPU) |
 | `modules/config.py` | loads config.yaml, resolves paths |
 | `modules/jsonio.py` | UTF-8, atomic JSON read / write |
+| `modules/download.py` | stage 0 – download the next source file |
 | `modules/extract_parquet.py` | stage 1 – extract |
 | `modules/transcribe.py` | stage 2 – transcribe |
 | `modules/codeswitch.py` | stage 3 – LLM clean-up, model fallback chain and `--eval` |
 | `gemma_server.py` | local Gemma 4 12B server for the fix stage (runs in `../venvs/gemma`; thinking off / budget / full) |
 | `prompts/codeswitch.txt` | the LLM instructions and examples |
 | `modules/labelstudio.py` | stage 4 – Label Studio import file |
-| `modules/build_dataset.py` | stage 5 – final dataset |
+| `modules/build_dataset.py` | stage 7 – final dataset |
 | `labelstudio/label_config.xml` | Label Studio labeling interface |
 | `labelstudio/start_labelstudio.sh` | starts Label Studio with local file serving |
-| `labelstudio/ls_upload.py` | one command: import file → Label Studio project (labeling setup, audio storage, tasks, prelabel); token in `.env` as `LABEL_STUDIO_TOKEN` |
+| `labelstudio/ls_upload.py` | stage 5 – one command: import file → Label Studio project (labeling setup, audio storage, tasks, prelabel); token in `.env` as `LABEL_STUDIO_TOKEN` |
 | `live/server.py`, `live/index.html` | live microphone transcriber |
 
 ## Licence
@@ -716,7 +783,7 @@ uv pip install -r requirements.txt
 uv venv ../venvs/labelstudio --python 3.12           # Python 3.12 via uv (not the system python3)
 uv pip install --python ../venvs/labelstudio/bin/python "label-studio==1.23.2" "sentry-sdk==2.77.0"
 
-# D. LLM keys
+# D. LLM keys + HF_TOKEN (Hugging Face)
 cp .env.example .env
 nano .env
 
@@ -736,22 +803,24 @@ python check_env.py
 cd ~/projects/Parakeet_Tamil_Kili
 source parakeet-tamil-kili/.venv/bin/activate
 
-# I. add a source file
-cp /path/to/<file>.parquet data/input_parquet/
+# I. stage 0: get the next source file (one per run; data/download_state.json = last one)
+python pipeline.py next                            # download + stages 1-4 in one go -> then continue at R
+python pipeline.py --parquet data/input_parquet/<file>.parquet    # continue that file if "next" was interrupted
+python pipeline.py download                        # or: only download, then K, L, N, Q one by one
 
-# J. quick test
+# J. (optional) quick test
 python pipeline.py --limit 16
 
-# K. extract audio
+# K. stage 1: extract audio
 python pipeline.py extract --parquet data/input_parquet/<file>.parquet
 
-# L. transcribe
+# L. stage 2: transcribe
 python pipeline.py transcribe --parquet data/input_parquet/<file>.parquet
 
 # M. (only for --backend gemma) start Gemma in a second terminal
 ../venvs/gemma/bin/python gemma_server.py
 
-# N. LLM clean-up
+# N. stage 3: LLM clean-up
 python pipeline.py fix --parquet data/input_parquet/<file>.parquet
 python pipeline.py fix --parquet data/input_parquet/<file>.parquet --backend gemma --thinking off --batch-size 6
 
@@ -762,10 +831,10 @@ tail -f data/fix.log
 # P. (optional) apply the Claude review + write "manual_correction needed.txt"
 python data/claude_review/apply_review.py
 
-# Q. build the Label Studio import file
+# Q. stage 4: build the Label Studio import file
 python pipeline.py labelstudio --parquet data/input_parquet/<file>.parquet
 
-# R. start Label Studio on the HPC in tmux (keeps running after VS Code closes), port 8090
+# R. stage 5: start Label Studio on the HPC in tmux (keeps running after VS Code closes), port 8090
 tmux new -s ls                                     # already exists? -> tmux attach -t ls
 cd ~/projects/Parakeet_Tamil_Kili
 source ../env.sh                                   # must show: Database ... labelstudio-data
@@ -789,13 +858,17 @@ python3 labelstudio/ls_upload.py <part>            # e.g. 00003; no argument = e
 # V. review: Space play, edit text, 1 correct / 2 corrected / 3 reject, Ctrl+Enter submit
 #    only submitted tasks go into the dataset; rejected ones are left out
 
-# W. project -> Export -> JSON (downloads to the laptop) -> put it on the HPC:
-#    VS Code Explorer: drag the file onto data/labelstudio_export/  (or right-click the folder -> Upload...)
-mkdir -p data/labelstudio_export
+# W. stage 6: project -> Export -> JSON (downloads to the laptop) -> put it on the HPC:
+mkdir -p data/labelstudio_export                   # on the HPC, once
+#    copy via ssh: run on the LAPTOP in Windows PowerShell (not the VS Code terminal, that one is on the HPC)
+#    hpc-ssh = Host in the laptop's ~/.ssh/config (Cloudflare tunnel); -C compresses, fast even for big exports
+# scp -C "C:\Users\<you>\Downloads\<export>.json" hpc-ssh:/home/sdvn_ssh/venujan/tanglish-train-data/Parakeet_Tamil_Kili/data/labelstudio_export/
+#    any file: scp -C "C:\path\to\file" hpc-ssh:/destination/folder/
+#    (VS Code drag-and-drop onto the folder also works, but is slow for files of a few MB or more)
 ls -lt data/labelstudio_export/                    # newest file on top = the one the dataset stage uses
 # each export has all reviews so far: export again any time, the newest wins
 
-# X. build the dataset: reviews -> metadata JSON (reviewed_transcript, review_status) -> data/dataset/
+# X. stage 7: build the dataset: reviews -> metadata JSON (reviewed_transcript, review_status) -> data/dataset/
 python pipeline.py dataset --parquet data/input_parquet/<file>.parquet                       # newest export
 python pipeline.py dataset --parquet data/input_parquet/<file>.parquet --export data/labelstudio_export/<export>.json
 # prints "N reviews applied, M tasks not reviewed yet"; review more -> export again -> re-run X (safe)
@@ -805,8 +878,7 @@ python pipeline.py dataset --parquet data/input_parquet/<file>.parquet --export 
 ls -lh data/dataset/
 python -c "import pyarrow.parquet as pq; print(pq.read_schema('data/dataset/<part>.parquet').metadata[b'created_by'].decode())"
 
-# Z. upload to Hugging Face
-pip install -U "huggingface_hub[hf_xet]"
-hf auth login
-cd data/dataset && hf upload <user>/<repo> . . --repo-type dataset --include "*.parquet"
+# Z. stage 8: upload to Hugging Face
+set -a; source .env; set +a                        # HF_TOKEN with write access
+hf upload <user>/<repo> data/dataset . --repo-type dataset --include "tanglish_train-*.parquet"
 ```

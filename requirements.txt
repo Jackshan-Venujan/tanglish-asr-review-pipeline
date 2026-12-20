@@ -27,6 +27,7 @@ soundfile>=0.12     # [0.14.0]  WAV read / write
 scipy>=1.11         # [1.18.1]  resampling (live transcriber)
 tqdm>=4.66          # [4.70.1]  progress bars
 pyyaml>=6.0         # [6.0.4]   config.yaml
+huggingface_hub>=0.23  # [1.33.0] download stage
 aiohttp>=3.9        # [3.14.5]  live transcriber web server
 datasets>=2.19      # [5.2.0]   optional: check the built dataset loads like on Hugging Face
 
