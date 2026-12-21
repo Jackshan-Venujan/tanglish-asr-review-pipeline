@@ -21,7 +21,7 @@ the preferred one is re-checked with one quick request after a cooldown (see cla
   gemini   Google AI Studio, key in .env as GEMINI_API_KEY
   groq     Groq cloud, key in .env as GROQ_API_KEY
   orcarouter  OrcaRouter (e.g. DeepSeek V4.1 Flash, free tier), key in .env as ORCAROUTER_API_KEY
-  gemma    local Gemma 4 12B on this GPU via gemma_server.py (start it first, see that file)
+  gemma    local Gemma 4 12B on this GPU via gemma_server.py (started and stopped automatically)
   ollama   local server on this machine, e.g. `ollama pull qwen3.5:4b`
 Keys are read from <project root>/.env (a key exported in the terminal wins).
 
@@ -46,6 +46,7 @@ from pathlib import Path
 from tqdm import tqdm
 
 from .jsonio import read_json, write_json
+from .local_server import LocalServer
 
 BACKENDS = {
     "gemini": {"url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
@@ -149,6 +150,7 @@ class _Backend:
         self.exhausted = False  # daily quota used up: skipped for the rest of this run
         self.cooldown_until = 0.0  # overloaded / down: skipped until this time.time()
         self.last = 0.0
+        self.server: LocalServer | None = None  # gemma: started when the chain first needs it
 
     @property
     def name(self) -> str:
@@ -193,6 +195,9 @@ class LLM:
                 b = _Backend(kind, {**base, **(m if isinstance(m, dict) else {"model": m})}, cfg)
                 if not b.model:
                     raise SystemExit(f"codeswitch: set codeswitch.{kind}.model (or models) in config.yaml")
+                server = base.get("server") or {}
+                if server.get("auto_start"):
+                    b.server = LocalServer(server, b.url, Path(root))
                 self.backends.append(b)
         if not self.backends:
             raise SystemExit("codeswitch: no usable backend in codeswitch.chain (see the messages above)")
@@ -209,6 +214,12 @@ class LLM:
     def name(self) -> str:
         """The backend that answered last (recorded as fix_model on every clip)."""
         return self.current.name
+
+    def close(self) -> None:
+        """Stop the local server if this run started it (frees the GPU). Call it when the stage ends."""
+        for b in self.backends:
+            if b.server and b.server.stop():
+                tqdm.write(f"  {b.name}: server stopped, GPU memory is free")
 
     def _order(self) -> list[tuple[_Backend, bool]]:
         """(backend, probe) in the order to try for this batch:
@@ -279,6 +290,13 @@ class LLM:
             if wait > 0:
                 time.sleep(wait)
             b.last = time.time()
+            if b.server:
+                had = b.server.proc
+                problem = b.server.ensure()
+                if problem:
+                    raise _Unavailable(problem, busy=True)
+                if b.server.proc is not had:
+                    tqdm.write(f"  {b.name}: server started (the first answer takes 1-2 min: the model is loading)")
             req = urllib.request.Request(b.url, json.dumps(body).encode(), headers, method="POST")
             try:
                 with urllib.request.urlopen(req, timeout=b.timeout) as resp:
@@ -313,7 +331,7 @@ class LLM:
                     delay = min(delay * 2, 120)
                     continue
                 hint = {"ollama": " (is Ollama running? `ollama serve`)",
-                        "gemma": " (is gemma_server.py running? `venvs/gemma/bin/python gemma_server.py`)"
+                        "gemma": " (see data/gemma_server.log)"
                         }.get(b.kind, "")
                 raise _Unavailable(f"{e}{hint}", busy=True) from None
 

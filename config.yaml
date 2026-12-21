@@ -72,11 +72,15 @@ codeswitch:                                 # stage "fix": LLM clean-up before r
     api_key_env: GROQ_API_KEY
     min_interval_sec: 2.5                   # free tier is rate-limited per minute
     extra_body: {reasoning_effort: none}    # no "thinking" - it only slows this edit task down
-  gemma:                                    # local Gemma 4 12B (~23 GB GPU) served by gemma_server.py - start it
-    model: gemma-4-12B-it                   #   in its own venv first:  venvs/gemma/bin/python gemma_server.py
+  gemma:                                    # local Gemma 4 12B (~23 GB GPU) served by gemma_server.py
+    model: gemma-4-12B-it
+    server:                                 # started when the chain first needs Gemma, stopped when fix ends
+      auto_start: true                      #   false = start it yourself: ../venvs/gemma/bin/python gemma_server.py
+      python: ../venvs/gemma/bin/python     #   its own venv
+      log: data/gemma_server.log
     url: http://127.0.0.1:8790/v1/chat/completions
     timeout_sec: 600                        # the first request also loads the model
-    retries: 1                              # server not running -> give up quickly, Ollama is next
+    retries: 1                              # still failing -> Ollama is next
     thinking: "off"                         # "off"    answers straight away (~11 s per batch of 6) - default
                                             # "budget" thinks for at most thinking_budget tokens, then must answer
                                             #          (~1 min per batch of 6)
@@ -111,6 +115,13 @@ dataset:
     - acoustic_en_prob
     - segment_id
     - conversation_id
+
+# ---- stage 8: upload - the Hugging Face dataset repos (python pipeline.py upload) ----
+upload:                                     # token: HF_TOKEN in .env, with WRITE access to these repos
+  repos:                                    # the files go to every repo listed here; the repos must already exist
+    - LankaAI/tamil-english-podcast-speech-transcription
+    - Venujan007/tanglish-speech-podcast-asr-dataset
+  path_in_repo: ""                          # "" = top level of the repo, or a folder name such as data
 
 # ---- stage 4: labelstudio - the import file for the review ----
 labelstudio:

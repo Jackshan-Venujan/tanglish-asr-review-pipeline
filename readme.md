@@ -46,10 +46,10 @@ One source parquet file goes through these stages. From stage 1 on, every stage 
 | 2 | **Transcribe** | `python pipeline.py transcribe` | GPU (Parakeet) | WAV → raw transcript |
 | 3 | **LLM fix** | `python pipeline.py fix` | LLM (Gemini → DeepSeek → Groq → local Gemma → local Ollama) | raw transcript → cleaned transcript (checked; falls back to raw if the LLM changed too much) |
 | 4 | **Import file** | `python pipeline.py labelstudio` | CPU | metadata → Label Studio tasks, pre-filled with the cleaned text |
-| 5 | **Review** | in Label Studio | **a person** | listen, correct, mark correct / corrected / reject |
+| 5 | **Upload to Label Studio + review** | `python3 labelstudio/ls_upload.py <part>`, then in Label Studio | script, then **a person** | import file → ready project; listen, correct, mark correct / corrected / reject |
 | 6 | **Export** | Label Studio → Export → JSON | a person | reviews → export file in `data/labelstudio_export/` |
 | 7 | **Build dataset** | `python pipeline.py dataset` | CPU | export → final parquet files (2 per source) + NeMo manifest |
-| 8 | **Upload** | `hf upload …` | a person | parquet files → Hugging Face dataset repo |
+| 8 | **Upload** | `python pipeline.py upload` | network | parquet files → Hugging Face dataset repos |
 
 Stages 5–8 need a person. The same stage numbers are used everywhere in this file.
 
@@ -62,6 +62,8 @@ Stages 5–8 need a person. The same stage numbers are used everywhere in this f
 | `python pipeline.py download` | 0 | only download the next file |
 | `python pipeline.py <stage> --parquet …` | one | run one stage: `extract`, `transcribe`, `fix`, `labelstudio` or `dataset` |
 | `python pipeline.py` | 1–4 | run on **every** parquet in `data/input_parquet/` |
+| `python3 labelstudio/ls_upload.py <part>` | 5 | **upload the import file to Label Studio** (`pipeline.py` does not do this) |
+| `python pipeline.py upload --parquet data/input_parquet/<file>.parquet` | 8 | **upload the final parquet files to Hugging Face** (token from `.env`) |
 
 ### Routine for each source file
 
@@ -70,9 +72,10 @@ One source file at a time, whenever you want the next one:
 1. `python pipeline.py next` - downloads one file and runs stages 1–4 on it, then stops.
 2. If it stopped part-way (LLM quota, Ctrl+C), continue **that file** with `--parquet` as in the table. Don't run
    `next` again: once the download is finished, `next` moves on to the following file.
-3. Review in Label Studio and export the result (stages 5–6).
-4. `python pipeline.py dataset --parquet data/input_parquet/<file>.parquet` (stage 7).
-5. Upload the new parquet files (stage 8).
+3. Start Label Studio and upload the file with `python3 labelstudio/ls_upload.py <part>` (stage 5).
+4. Review in Label Studio and export the result (stages 5–6).
+5. `python pipeline.py dataset --parquet data/input_parquet/<file>.parquet` (stage 7).
+6. `python pipeline.py upload --parquet data/input_parquet/<file>.parquet` (stage 8).
 
 ## Step by step: one source file from start to finish
 
@@ -143,11 +146,13 @@ python pipeline.py fix --parquet data/input_parquet/<file>.parquet --backend gem
   Tamil spelling and punctuation. Each answer is checked; one that changed too much is not used. See
   [LLM clean-up](#llm-clean-up-stage-3-fix) for each model, batch size and thinking, and
   [LLM fallback chain](#llm-fallback-chain) for how the model is chosen.
-- **Local Gemma:** start `../venvs/gemma/bin/python gemma_server.py` in a second terminal first
-  ([Local Gemma](#local-gemma-gemma_serverpy)).
+- **Local Gemma:** nothing to start. When the cloud models are out of quota or unavailable, `fix` starts the Gemma
+  server itself, and stops it when the stage ends ([Local Gemma](#local-gemma-gemma_serverpy)).
 - **Output:** `fixed_transcript` and `fix_status` (`ok` / `fallback` / `error`) in `data/metadata/<file>.json`.
 - **Check:** the `fix status` line in the log. Clips marked `error` are retried when you run the stage again;
   clips marked `fallback` start from the raw text in Label Studio.
+- **Long run, laptop off:** run it inside tmux, see
+  [Run it overnight with tmux](#run-it-overnight-with-tmux-laptop-off).
 
 ### Stage 4 – Build the Label Studio import file
 
@@ -157,24 +162,42 @@ python pipeline.py labelstudio --parquet data/input_parquet/<file>.parquet
 
 - **What it does:** turns the metadata into Label Studio tasks, each pre-filled with the cleaned text (or the
   raw text where the LLM fell back). Clips already reviewed are left out.
-- **Output:** `data/labelstudio_import/tanglish-dataset_<file>.json` - the file you upload to Label Studio.
+- **Output:** `data/labelstudio_import/tanglish-dataset_<file>.json` - the file `ls_upload.py` uploads in stage 5.
   From Windows it is at `\\wsl.localhost\Ubuntu\home\<user>\projects\Parakeet_Tamil_Kili\data\labelstudio_import\`.
 - **Check:** the log line `N Label Studio tasks, M pre-filled with the LLM text`.
 
-### Stage 5 – Review in Label Studio
+### Stage 5 – Upload to Label Studio and review
+
+The upload is one command, but a separate one: `python pipeline.py labelstudio` (stage 4) only creates the import file.
+
+**1. Start Label Studio** in a second terminal (or tmux) from the project folder, and leave it running:
 
 ```bash
-# second terminal (or tmux): start Label Studio, then open http://localhost:8090
+source ../env.sh                                   # if you use env.sh: keeps the projects in labelstudio-data/
 PORT=8090 LS_BIN=../venvs/labelstudio/bin/label-studio bash labelstudio/start_labelstudio.sh
-# first terminal: create the project and import the tasks of this file
+```
+
+**2. Upload the import file** in the first terminal:
+
+```bash
 python3 labelstudio/ls_upload.py <part>            # e.g. 00004; no argument = every import file
 ```
 
-- **What it does:** you listen to every clip, correct the text and mark it **correct / corrected / reject**.
-- **Project setup:** `ls_upload.py` does all of it (labeling interface, audio storage, tasks, pre-filled text). It needs
-  `LABEL_STUDIO_TOKEN` and `LABEL_STUDIO_URL=http://localhost:8090` in `.env`. To do it by hand, see
-  [Label Studio review](#label-studio-review).
-- **Tip:** filter the `llm` column on `fallback` and `error` to find the clips that start from the raw text.
+- **What it does:** creates the project, sets up the labeling screen and the audio folder, imports the tasks, turns on
+  the pre-filled text, and prints the project link.
+- **Needs (once):** `LABEL_STUDIO_TOKEN` and `LABEL_STUDIO_URL=http://localhost:8090` in `.env`. Create the token in
+  Label Studio: avatar → Account & Settings → Personal Access Token.
+- **Check:** the log line `imported N tasks (M pre-filled)`.
+- **`Cannot reach Label Studio`:** it is not running, or `LABEL_STUDIO_URL` has the wrong port.
+- **`project already has N tasks - skipped`:** nothing was uploaded. The script never changes a project that has tasks,
+  so finish all text corrections and re-run stage 4 **before** uploading. To replace tasks that are already there, see
+  "Re-importing a rebuilt tasks file" in [Label Studio review](#label-studio-review).
+
+**3. Review:** open the link, listen to every clip, correct the text and mark it **correct / corrected / reject**.
+
+- **Do first:** filter the `listen` column on "is not empty". These are the clips in `data/manual_correction needed.txt`;
+  the `LISTEN:` note above the audio says what to check.
+- **Also:** filter the `llm` column on `fallback` and `error` to find the clips that start from the raw text.
 
 ### Stage 6 – Export the review
 
@@ -183,6 +206,10 @@ over **from the laptop** (Windows PowerShell, not the VS Code terminal):
 
 ```powershell
 scp -C "C:\Users\<you>\Downloads\<export>.json" <ssh-host>:<project folder>/data/labelstudio_export/
+
+scp -C "$HOME\Downloads\<export>.json" hpc-ssh:/home/sdvn_ssh/venujan/tanglish-train-data/Parakeet_Tamil_Kili/data/labelstudio_export/
+
+scp -C "C:\Users\H.S.Thishon\Downloads\project-4-at-2026-12-20-17-35-0b81da5c.json" hpc-ssh:/home/sdvn_ssh/venujan/tanglish-train-data/Parakeet_Tamil_Kili/data/labelstudio_export/
 ```
 
 - **`<ssh-host>`:** the `Host` name in the laptop's `~/.ssh/config`, the same one VS Code uses.
@@ -195,6 +222,9 @@ scp -C "C:\Users\<you>\Downloads\<export>.json" <ssh-host>:<project folder>/data
 ```bash
 python pipeline.py dataset --parquet data/input_parquet/<file>.parquet
 python pipeline.py dataset --parquet data/input_parquet/<file>.parquet --export data/labelstudio_export/<export>.json
+
+for eg:
+python pipeline.py dataset --parquet data/input_parquet/zhagaram_train-00004-of-00097.parquet --export data/labelstudio_export/project-4-at-2026-12-20-17-35-0b81da5c.json
 ```
 
 - **What it does:** copies the reviewed text back into the metadata JSON and builds the final dataset from the
@@ -206,15 +236,42 @@ python pipeline.py dataset --parquet data/input_parquet/<file>.parquet --export 
 ### Stage 8 – Upload to Hugging Face
 
 ```bash
-set -a; source .env; set +a                        # gives HF_TOKEN to the hf command (it does not read .env itself)
-hf auth whoami                                     # shows your account
-hf upload <user>/<repo> data/dataset . --repo-type dataset --include "tanglish_train-*.parquet"
+python pipeline.py upload --dry-run --parquet data/input_parquet/<file>.parquet   # check only, sends nothing
+python pipeline.py upload --parquet data/input_parquet/<file>.parquet             # upload to every repo in the list
+python pipeline.py upload --parquet data/input_parquet/<file>.parquet --repo <user>/<repo>   # to this repo only
 ```
 
-- **What it does:** uploads the final parquet files to the top level of the dataset repo (replace `.` with a folder
-  name to put them there). Files with the same name are replaced. For a second repo, run it again with that name.
-- **Token:** `HF_TOKEN` needs **write** access to the repo.
-- **Never upload** `manifest.jsonl`: it contains local paths. The `--include` above leaves it out.
+How it knows what to upload and where:
+
+| Question | Where the answer comes from |
+|---|---|
+| Which repos? | `upload.repos` in `config.yaml` (every repo in the list), or `--repo` for one run |
+| Where inside the repo? | `upload.path_in_repo` in `config.yaml`; `""` = top level, or a folder name |
+| Which files? | `--parquet` picks the source file; its 2 final parts are taken from `data/dataset/`. Without `--parquet`: every parquet file in `data/dataset/` |
+| Which account? | `HF_TOKEN` in `.env`, read automatically (no `hf auth login` needed) |
+
+```yaml
+# config.yaml
+upload:
+  repos:                                    # put # in front of a repo to skip it
+    - LankaAI/tamil-english-podcast-speech-transcription
+    - Venujan007/tanglish-speech-podcast-asr-dataset
+  path_in_repo: ""
+```
+
+- **Several repos:** one command sends the same files to each repo, one after the other, in the order of the list.
+  If one fails, the others still get their upload, and the last line says `not uploaded to: <repo>`. Fix the
+  problem, then send to just that one with `--repo`.
+- **Before the first upload:** run the `--dry-run` line. Every repo should show `repo found`, with no `WARNING` or
+  `FAILED`.
+- **Token:** it needs **write** access to each repo; read access is enough for the download only. For a repo of an
+  organisation, your account also needs write permission there. Change it at https://huggingface.co/settings/tokens.
+- **`Repository Not Found`:** the repo does not exist (it is not created for you), the name is wrong, or the token has
+  no access to it.
+- **Files with the same name are replaced** in the repo.
+- **Commit message:** each parquet file is its own commit, `Upload <file name>`, for example
+  `Upload tanglish_train-000008-of-000194.parquet`. The number comes from the file name.
+- **Never upload** `manifest.jsonl`: it contains local paths. This command leaves it out.
 - **Check:** the files are listed on the repo's **Files** tab.
 
 ## Results so far
@@ -259,7 +316,8 @@ uv pip install --python ../venvs/labelstudio/bin/python "label-studio==1.23.2" "
 # 4. keys and tokens: copy the template and put yours in it
 cp .env.example .env          # then edit .env:  GEMINI_API_KEY=...  ORCAROUTER_API_KEY=...  GROQ_API_KEY=...
 #    an LLM provider without a key is simply left out; the order is set in config.yaml -> codeswitch.chain
-#    HF_TOKEN=hf_...  Hugging Face token for the download (accept the source dataset's terms first, see stage 0)
+#    HF_TOKEN=hf_...  Hugging Face token: download (accept the source dataset's terms first, see stage 0)
+#                     and upload (needs WRITE access to your dataset repos, see stage 8)
 
 # 5. (optional) local Gemma 4 12B in its own venv - the kili venv's transformers is too old for it
 uv venv ../venvs/gemma --python 3.12
@@ -283,12 +341,9 @@ The model (~2.5 GB) downloads automatically from Hugging Face on the first trans
 cd ~/projects/Parakeet_Tamil_Kili
 source parakeet-tamil-kili/.venv/bin/activate     # keys and tokens come from .env automatically
 
-# in a second terminal, when running the fix stage with local Gemma:
-../venvs/gemma/bin/python gemma_server.py         # leave it running; Ctrl+C when done
-
 # in a second terminal, when reviewing (from the project folder):
 source ../env.sh                                  # if you use env.sh: keeps Label Studio's data in labelstudio-data/
-LS_BIN=../venvs/labelstudio/bin/label-studio bash labelstudio/start_labelstudio.sh      # then open http://localhost:8080
+PORT=8090 LS_BIN=../venvs/labelstudio/bin/label-studio bash labelstudio/start_labelstudio.sh   # then open http://localhost:8090
 ```
 
 ## Flow
@@ -328,7 +383,7 @@ data/dataset/<prefix>-NNNNNN-of-TTTTTT.parquet   final dataset (see "Final datas
 data/dataset/<parquet>/manifest.jsonl            NeMo training manifest (local paths - do not publish)
 data/dataset/summary.json
         │
-        │  8. hf upload    (only the parquet files)
+        │  8. upload       modules/upload.py (only the parquet files)
         ▼
 your Hugging Face dataset repo
 ```
@@ -386,7 +441,7 @@ python pipeline.py fix                           # whole chain: Gemini → DeepS
 python pipeline.py fix --backend gemini          # only the Gemini models (they still fall back to each other)
 python pipeline.py fix --backend orcarouter      # only DeepSeek V4.1 Flash (OrcaRouter)
 python pipeline.py fix --backend groq            # only Groq
-python pipeline.py fix --backend gemma           # only local Gemma - start gemma_server.py first (see below)
+python pipeline.py fix --backend gemma           # only local Gemma (its server starts and stops by itself)
 python pipeline.py fix --backend ollama          # only local Ollama - `ollama serve` must be running
 python pipeline.py fix --limit 30                # try it on the first 30 clips first
 ```
@@ -415,6 +470,82 @@ tail -f data/fix.log                             # progress bar: clips done / le
 ```
 
 At the end the log prints `fix status: {'ok': …, 'fallback': …, 'error': …, 'changed': …}`.
+
+### Run it overnight with tmux (laptop off)
+
+The work runs on the HPC; tmux keeps it running after the laptop
+disconnects, sleeps or shuts down. Only the HPC must stay on.
+
+```bash
+# 1. open a tmux session called "fix"  (already exists? -> tmux attach -t fix)
+tmux new -s fix
+
+# 2. inside tmux: go to the project and turn on the Python environment
+cd /home/sdvn_ssh/venujan/tanglish-train-data/Parakeet_Tamil_Kili
+source parakeet-tamil-kili/.venv/bin/activate
+
+# 3. start the whole LLM chain; if every model is out of quota, wait 30 minutes and continue by itself
+until python pipeline.py fix --parquet data/input_parquet/<file>.parquet; do echo "waiting 30 min"; sleep 1800; done
+
+# 4. wait until the clip count in the progress bar goes up (the first count can take a few minutes)
+
+# 5. leave it running: press Ctrl+B, let go, then press D  ->  [detached (from session fix)]
+
+# 6. check from the normal terminal that it is still running
+pgrep -af "pipeline.py fix"
+```
+
+**When can the laptop be turned off?** When step 6 prints a line with `pipeline.py fix`. If it prints nothing, the fix is
+not running: go back with `tmux attach -t fix` and read the message (often Enter was not pressed after pasting).
+
+**Why Ctrl+B, then D?** It leaves ("detaches" from) the session while the work inside continues. Ctrl+B tells tmux that
+the next key is a command; D means detach. Don't leave with Ctrl+C: that stops the fix.
+
+**In the morning:** connect to the HPC and go back into the session:
+
+```bash
+tmux attach -t fix
+```
+
+| You see | Meaning | What to do |
+|---|---|---|
+| `done in N min` | finished | `python pipeline.py labelstudio --parquet data/input_parquet/<file>.parquet` (stage 4) |
+| the progress bar still moving | still working | leave it running: Ctrl+B, then D |
+| `waiting 30 min` | no model could answer | nothing, it tries again by itself |
+| `timed out`, `unavailable`, `HTTP 503` | a model is overloaded | nothing, the chain retries or moves to the next model |
+| the same other error again and again | for example a wrong API key | Ctrl+C, fix the problem, start again |
+
+Other tmux commands:
+
+| To | Command |
+|---|---|
+| List the tmux sessions | `tmux ls` |
+| Stop the work | Ctrl+C inside the session (finished clips are saved; the same command continues) |
+| Close the session when finished | `exit` inside the session |
+
+What the command in step 3 does:
+
+| Part | Meaning |
+|---|---|
+| `until ...; do ...; done` | repeat until `fix` finishes without an error |
+| `python pipeline.py fix --parquet ...` | the real work; every run continues with the clips that are left |
+| `echo "waiting 30 min"` | shows on the screen that it is waiting |
+| `sleep 1800` | pause this loop for 1,800 seconds before the next try (it does not put the HPC to sleep) |
+
+What happens during the night:
+
+1. The cloud models work first: Gemini → OrcaRouter → Groq.
+2. When none of them can answer, `fix` starts the local Gemma server and continues with it.
+3. When all clips are done, `fix` stops the Gemma server, the GPU is free and the loop ends.
+
+Good to know:
+
+- **No `--backend`:** with it, only that one model is used and the chain cannot switch to the next one.
+- **Gemma needs no session of its own:** `fix` starts its server when the cloud models run out and stops it at the end.
+  The 30-minute wait is then only a safety net, for example when the GPU is full.
+- **Only one `fix` per file at a time:** two runs on the same file overwrite each other's results. Check first with
+  `pgrep -af "pipeline.py fix"`; it prints nothing when no run is active.
+- **The time left in the progress bar is only a guess:** it changes when the chain moves to a faster or slower model.
 
 ### Batch size
 
@@ -445,7 +576,18 @@ Gemma 4 12B runs on this GPU through a small server, `gemma_server.py`, in its *
 the kili venv's transformers is too old for Gemma 4, and upgrading it there could break NeMo. The fix stage talks to
 the server like to a cloud API (`http://127.0.0.1:8790`; port 8765 is the live transcriber).
 
-**Start it** in a second terminal and leave it running while `fix` runs:
+**It starts and stops by itself** (`codeswitch.gemma.server.auto_start: true` in `config.yaml`):
+
+- **Start:** when the chain reaches Gemma for the first time, or at once with `--backend gemma`. The log says
+  `server started`; the first answer takes 1-2 minutes because the model is loading.
+- **Stop:** when `fix` ends - all clips done, out of quota, an error or Ctrl+C. The log says
+  `server stopped, GPU memory is free`. It also stops if `fix` is killed or its terminal is closed.
+- **In between:** if a cloud model comes back, the chain returns to it. Gemma frees the GPU after 15 idle minutes and
+  loads again when needed.
+- **Server log:** `data/gemma_server.log`. If Gemma does not start, the reason is there.
+
+**Start it yourself** (optional, for example to try it or to use the options below). `fix` then uses your server and
+does not stop it:
 
 ```bash
 cd <project>
@@ -454,8 +596,7 @@ cd <project>
 curl -s http://127.0.0.1:8790/health                     # {"ok": true, "model": ..., "loaded": true/false}
 ```
 
-Then, in the first terminal: `python pipeline.py fix --backend gemma` (or the whole chain - Gemma is used when the
-cloud models fail). Ctrl+C stops the server. If the server is not running, the chain notices at once and moves on.
+Ctrl+C stops a server you started yourself.
 
 | Server option | Default | Meaning |
 |---|---|---|
@@ -606,7 +747,7 @@ general one)
 | `back to <model>` | the quick re-check succeeded; the run uses the preferred model again |
 | `<model>: daily quota used up - skipped for the rest of this run` | the model is out of quota until the next run |
 | `<model>: request too large - splitting the batch in half` | the batch was too big for this model |
-| `... (is gemma_server.py running? ...)` | the Gemma server is not started |
+| `the Gemma server stopped while starting` or `... (see data/gemma_server.log)` | the local Gemma server has a problem; the reason is at the end of `data/gemma_server.log` |
 
 Cooldowns and used-up quotas are kept **only for the current run**. A new run starts again at the first model in
 the chain; if that model is still out of quota, the first batch finds out again and moves on. When you know the
@@ -614,7 +755,10 @@ Gemini quota is used up for the day, start with `--backend orcarouter` or `--bac
 
 ## Label Studio review
 
-1. Start it from the project folder: `LS_BIN=../venvs/labelstudio/bin/label-studio bash labelstudio/start_labelstudio.sh`, open http://localhost:8080 (from Windows too).
+`python3 labelstudio/ls_upload.py <part>` does steps 2–5 for you (see stage 5 above); follow them only to set up a
+project by hand.
+
+1. Start it from the project folder: `PORT=8090 LS_BIN=../venvs/labelstudio/bin/label-studio bash labelstudio/start_labelstudio.sh`, open http://localhost:8090 (from Windows too).
    `LS_BIN` tells the script where Label Studio is installed (it only looks in `~/venvs/labelstudio` by itself).
    If you use `env.sh`, run `source ../env.sh` first, so Label Studio keeps its database, account and projects in
    `labelstudio-data/` (otherwise they go to `~/.local/share/label-studio`).
@@ -643,6 +787,7 @@ with **Columns**:
 | `llm_transcript` | the pre-filled text (LLM text, or raw text where the LLM fell back) - to read and search in the table; edits go in the Transcript box |
 | `auto_transcript` | raw Parakeet output |
 | `llm` | LLM result: ok / fallback / error / not run |
+| `listen` | `LISTEN: …` = what to check by ear, for clips in `data/manual_correction needed.txt`; otherwise empty |
 | `file_name`, `duration`, `category`, `start_time`, `end_time`, `tamil_prob` | from the source parquet (fields the source has no data for are left out) |
 | `record_id`, `audio`, `info` | clip id (links the review back to the metadata), audio URL, the clip details line |
 
@@ -688,12 +833,12 @@ carries hidden file metadata `created_by` (`config.yaml → dataset.created_by`)
 python -c "import pyarrow.parquet as pq; print(pq.read_schema('data/dataset/<file>.parquet').metadata[b'created_by'].decode())"
 ```
 
-**Upload to Hugging Face** - only the parquet files (and the dataset card `README.md`), never `manifest.jsonl`
-(it contains local paths):
+**Upload to Hugging Face** - only the parquet files, never `manifest.jsonl` (it contains local paths).
+Repos: `config.yaml` → `upload.repos`; token: `HF_TOKEN` in `.env` with write access:
 
 ```bash
-set -a; source .env; set +a                                      # HF_TOKEN with WRITE access to the repo
-hf upload <user>/<repo> data/dataset . --repo-type dataset --include "tanglish_train-*.parquet"
+python pipeline.py upload --dry-run                # check the token and the repos, sends nothing
+python pipeline.py upload --parquet data/input_parquet/<file>.parquet   # the 2 parts of this source file
 ```
 
 ## Live transcriber
@@ -726,8 +871,10 @@ transcribe stage on a 6 GB GPU.
 | `modules/config.py` | loads config.yaml, resolves paths |
 | `modules/jsonio.py` | UTF-8, atomic JSON read / write |
 | `modules/download.py` | stage 0 – download the next source file |
+| `modules/upload.py` | stage 8 – upload the final parquet files to Hugging Face |
 | `modules/extract_parquet.py` | stage 1 – extract |
 | `modules/transcribe.py` | stage 2 – transcribe |
+| `modules/local_server.py` | stage 3 – starts and stops the local Gemma server |
 | `modules/codeswitch.py` | stage 3 – LLM clean-up, model fallback chain and `--eval` |
 | `gemma_server.py` | local Gemma 4 12B server for the fix stage (runs in `../venvs/gemma`; thinking off / budget / full) |
 | `prompts/codeswitch.txt` | the LLM instructions and examples |
@@ -817,14 +964,16 @@ python pipeline.py extract --parquet data/input_parquet/<file>.parquet
 # L. stage 2: transcribe
 python pipeline.py transcribe --parquet data/input_parquet/<file>.parquet
 
-# M. (only for --backend gemma) start Gemma in a second terminal
-../venvs/gemma/bin/python gemma_server.py
+# M. local Gemma: nothing to start - the fix stage starts and stops its server by itself
 
 # N. stage 3: LLM clean-up
 python pipeline.py fix --parquet data/input_parquet/<file>.parquet
 python pipeline.py fix --parquet data/input_parquet/<file>.parquet --backend gemma --thinking off --batch-size 6
 
-# O. (optional) in the background, with a log
+# O. (optional) overnight in tmux, laptop off (Ctrl+B then D = leave it running | tmux attach -t fix = back)
+tmux new -s fix                                    # then, inside it, from the project folder with the venv active:
+until python pipeline.py fix --parquet data/input_parquet/<file>.parquet; do echo "waiting 30 min"; sleep 1800; done
+#    or in the background, with a log
 nohup python pipeline.py fix --parquet data/input_parquet/<file>.parquet --backend gemma > data/fix.log 2>&1 &
 tail -f data/fix.log
 
@@ -879,6 +1028,6 @@ ls -lh data/dataset/
 python -c "import pyarrow.parquet as pq; print(pq.read_schema('data/dataset/<part>.parquet').metadata[b'created_by'].decode())"
 
 # Z. stage 8: upload to Hugging Face
-set -a; source .env; set +a                        # HF_TOKEN with write access
-hf upload <user>/<repo> data/dataset . --repo-type dataset --include "tanglish_train-*.parquet"
+python pipeline.py upload --dry-run                # check the token and the repos, sends nothing
+python pipeline.py upload --parquet data/input_parquet/<file>.parquet   # the 2 parts of this source file
 ```

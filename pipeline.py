@@ -13,6 +13,8 @@
   python pipeline.py labelstudio           # import file; clips already reviewed are left out
   python pipeline.py dataset               # stage 7, after review: newest export in data/labelstudio_export/
   python pipeline.py dataset --export data/labelstudio_export/project-1.json
+  python pipeline.py upload                # stage 8: final parquet files -> Hugging Face (HF_TOKEN from .env)
+  python pipeline.py upload --dry-run      # check the token and the repos, send nothing
 
 Every stage reads and updates the same JSON (data/metadata/<parquet stem>.json) and can be re-run safely:
 finished work is skipped, so an interrupted run just continues.
@@ -22,7 +24,7 @@ transcript, LLM text, review). Stages only add fields to it, so any stage can be
 and nothing depends on a program staying open.
 
 Who does the work:  extract = CPU | transcribe = GPU | fix = LLM (cloud or local) | labelstudio = CPU
-                    review = a person in Label Studio | dataset = CPU
+                    review = a person in Label Studio | dataset = CPU | upload = network
 """
 from __future__ import annotations
 
@@ -91,12 +93,15 @@ def stage_fix(cfg, parquets, args):
         c["gemma"] = {**(c.get("gemma") or {}), "thinking": args.thinking}
     batch_size = args.batch_size or c.get("batch_size", 15)
     llm = LLM(c, cfg["root"])
-    for js in _existing_jsons(cfg, parquets, "fix"):
-        print(f"[3/4 fix{' --eval' if args.eval else ''}] {js}  ({llm.name})")
-        if args.eval:
-            evaluate(llm, js, cfg["root"] / "data" / "eval", batch_size=batch_size)
-        else:
-            fix_json(llm, js, batch_size=batch_size, limit=args.limit, overwrite=args.overwrite)
+    try:
+        for js in _existing_jsons(cfg, parquets, "fix"):
+            print(f"[3/4 fix{' --eval' if args.eval else ''}] {js}  ({llm.name})")
+            if args.eval:
+                evaluate(llm, js, cfg["root"] / "data" / "eval", batch_size=batch_size)
+            else:
+                fix_json(llm, js, batch_size=batch_size, limit=args.limit, overwrite=args.overwrite)
+    finally:  # finished, out of quota, error or Ctrl+C: stop the Gemma server if this run started it
+        llm.close()
 
 
 def stage_labelstudio(cfg, parquets, args):
@@ -133,6 +138,30 @@ def stage_dataset(cfg, parquets, args):
     write_summary(p["dataset_dir"], results)
 
 
+def stage_upload(cfg, args):
+    """8. data/dataset/*.parquet -> the Hugging Face dataset repos in config.yaml upload.repos.
+    Not part of 'all': it publishes files, so it only runs when asked for. --parquet: only that source's parts."""
+    from modules.build_dataset import part_names
+    from modules.codeswitch import load_dotenv
+    from modules.upload import upload_files
+
+    u, d, folder = cfg.get("upload") or {}, cfg.get("dataset", {}), Path(cfg["paths"]["dataset_dir"])
+    repos = [args.repo] if args.repo else u.get("repos") or []
+    if not repos:
+        sys.exit("upload: no repo - set upload.repos in config.yaml or pass --repo <user>/<repo>")
+    if args.parquet:
+        files = [folder / n for q in list_parquets(args.parquet)
+                 for n in part_names(Path(q).stem, d.get("parts_per_file", 2), d.get("name_prefix"))]
+    else:
+        files = sorted(folder.glob("*.parquet"))
+    missing = [f.name for f in files if not f.exists()]
+    if missing or not files:
+        sys.exit(f"upload: {', '.join(missing) or 'no .parquet files'} not in {folder} - run the dataset stage first")
+    load_dotenv(cfg["root"] / ".env")  # HF_TOKEN
+    print("[8 upload]")
+    upload_files(files, repos, u.get("path_in_repo") or "", dry_run=args.dry_run)
+
+
 def _existing_jsons(cfg, parquets, stage) -> list[Path]:
     """The metadata JSON of every input parquet; stops with a clear message if extract has not run yet."""
     jsons = [metadata_path_for(q, cfg["paths"]["metadata_dir"]) for q in parquets]
@@ -154,7 +183,7 @@ def _newest(folder: Path) -> Path:
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
-    ap.add_argument("stage", nargs="?", default="all", choices=("all", "download", "next", *STAGES, "dataset"),
+    ap.add_argument("stage", nargs="?", default="all", choices=("all", "download", "next", *STAGES, "dataset", "upload"),
                     help="'all' = extract + transcribe + fix + labelstudio (default); "
                          "'next' = download the next source file, then 'all' on it")
     ap.add_argument("--config", default=str(Path(__file__).with_name("config.yaml")))
@@ -171,9 +200,13 @@ def main():
     ap.add_argument("--overwrite", action="store_true",
                     help="redo work already done (re-write WAVs / re-transcribe / re-run the LLM)")
     ap.add_argument("--export", help="dataset stage: Label Studio export JSON (default: newest in export dir)")
+    ap.add_argument("--repo", help="upload stage: send to this Hugging Face dataset repo only (default: upload.repos)")
+    ap.add_argument("--dry-run", action="store_true", help="upload stage: check token and repos, send nothing")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
+    if args.stage == "upload":
+        return stage_upload(cfg, args)
     if args.stage in ("download", "next"):
         if args.parquet:
             ap.error(f"--parquet cannot be used with '{args.stage}' (it always takes the next file)")
