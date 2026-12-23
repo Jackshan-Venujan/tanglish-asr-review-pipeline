@@ -1,8 +1,11 @@
 """Source parquet -> WAV + JSON -> Parakeet transcripts -> LLM clean-up -> Label Studio review -> new dataset.
 
-  python pipeline.py download              # stage 0: next source parquet from Hugging Face -> data/input_parquet/
-  python pipeline.py next                  # download the next file, then run stages 1-4 on it
-  python pipeline.py                       # stages 1-4: extract, transcribe, fix, labelstudio (every parquet)
+  python pipeline.py next                  # ONE COMMAND: download the next file, stages 1-4, upload to Label Studio
+  python pipeline.py next --gemma          # the same, but the fix stage uses only local Gemma (no fallback chain)
+                                           #   also: --gemini | --orcarouter | --groq | --ollama; none = the chain
+  python pipeline.py                       # stages 1-4 + Label Studio upload on the parquet(s) already downloaded
+  python pipeline.py next --no-ls-upload   # stop after the import file (stage 4), do not touch Label Studio
+  python pipeline.py download              # stage 0 only: next source parquet from Hugging Face -> data/input_parquet/
   python pipeline.py extract --limit 20    # one stage only (quick test on the first 20 rows)
   python pipeline.py transcribe
   python pipeline.py fix                   # LLM: English words to English, Tamil typos, punctuation
@@ -23,6 +26,11 @@ Why one JSON per source file: it is the single place that holds everything about
 transcript, LLM text, review). Stages only add fields to it, so any stage can be re-run or run later on its own,
 and nothing depends on a program staying open.
 
+Label Studio upload (end of 'all' / 'next'): labelstudio/ls_upload.py for each new import file. It needs Label
+Studio running and LABEL_STUDIO_TOKEN in .env; if that fails the run still ends normally and prints the command.
+It is skipped while clips still have fix_status "error" (a project with tasks is never updated, so it waits until
+the text is final): run the same command again to retry those clips, then it uploads.
+
 Who does the work:  extract = CPU | transcribe = GPU | fix = LLM (cloud or local) | labelstudio = CPU
                     review = a person in Label Studio | dataset = CPU | upload = network
 """
@@ -37,6 +45,7 @@ from modules.config import load_config
 from modules.extract_parquet import extract_parquet, list_parquets, metadata_path_for
 
 STAGES = ("extract", "transcribe", "fix", "labelstudio")
+BACKENDS = ("gemini", "orcarouter", "groq", "gemma", "ollama")
 
 
 def stage_download(cfg) -> Path | None:
@@ -118,6 +127,29 @@ def stage_labelstudio(cfg, parquets, args):
                     model_version=ls.get("model_version", "parakeet-tamil-kili"))
 
 
+def stage_ls_upload(cfg, parquets, args):
+    """5 (first half). Import file -> Label Studio project, by running labelstudio/ls_upload.py on it.
+    Then a person reviews in Label Studio. Problems here never stop the run: the import file is ready either way."""
+    import json, subprocess
+
+    p, prefix = cfg["paths"], cfg["labelstudio"].get("task_file_prefix", "")
+    for js in _existing_jsons(cfg, parquets, "ls-upload"):
+        task_file = p["labelstudio_import_dir"] / f"{prefix}{js.stem}.json"
+        later = f"python3 labelstudio/ls_upload.py {task_file.relative_to(cfg['root'])}"
+        print(f"[5 Label Studio upload] {task_file.name}")
+        errors = sum(r.get("fix_status") == "error" for r in json.loads(js.read_text(encoding="utf-8")))
+        if errors:
+            print(f"  skipped: {errors} clips have fix_status 'error' - run the same command again to retry them "
+                  f"(or upload as it is: {later})")
+            continue
+        if not task_file.exists():
+            print(f"  skipped: {task_file} not found")
+            continue
+        if subprocess.run([sys.executable, str(cfg["root"] / "labelstudio" / "ls_upload.py"), str(task_file)],
+                          cwd=cfg["root"]).returncode:
+            print(f"  Label Studio upload FAILED (see above). The import file is ready; when Label Studio runs: {later}")
+
+
 def stage_dataset(cfg, parquets, args):
     """7. Label Studio export -> reviews copied into the metadata JSON -> final parquet parts + NeMo manifest.
     Not part of 'all': it needs the human review to be done (or partly done) first."""
@@ -189,8 +221,14 @@ def main():
     ap.add_argument("--config", default=str(Path(__file__).with_name("config.yaml")))
     ap.add_argument("--parquet", help="a .parquet file or folder (overrides paths.input_parquet)")
     ap.add_argument("--limit", type=int, help="extract / fix only the first N rows of each parquet (for testing)")
-    ap.add_argument("--backend", choices=("gemini", "orcarouter", "groq", "gemma", "ollama"),
-                    help="fix stage: use only this backend instead of the codeswitch.chain fallback order")
+    llm = ap.add_mutually_exclusive_group()
+    llm.add_argument("--backend", choices=BACKENDS,
+                     help="fix stage: use only this backend instead of the codeswitch.chain fallback order")
+    for b in BACKENDS:
+        llm.add_argument(f"--{b}", dest="backend", action="store_const", const=b,
+                         help=f"fix stage: use only {b} (same as --backend {b}); no option = the fallback chain")
+    ap.add_argument("--no-ls-upload", action="store_true",
+                    help="'all' / 'next': stop after the import file, do not upload it to Label Studio")
     ap.add_argument("--eval", action="store_true",
                     help="fix stage: score raw vs LLM text against the clips already reviewed (metadata untouched)")
     ap.add_argument("--batch-size", type=int, help="override transcribe.batch_size (transcribe) or "
@@ -223,6 +261,8 @@ def main():
     t0 = time.time()
     for name in (STAGES if args.stage in ("all", "next") else (args.stage,)):
         run[name](cfg, parquets, args)
+    if args.stage in ("all", "next") and not args.no_ls_upload and not args.limit:
+        stage_ls_upload(cfg, parquets, args)
     print(f"done in {(time.time() - t0) / 60:.1f} min")
 
 

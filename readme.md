@@ -46,36 +46,91 @@ One source parquet file goes through these stages. From stage 1 on, every stage 
 | 2 | **Transcribe** | `python pipeline.py transcribe` | GPU (Parakeet) | WAV → raw transcript |
 | 3 | **LLM fix** | `python pipeline.py fix` | LLM (Gemini → DeepSeek → Groq → local Gemma → local Ollama) | raw transcript → cleaned transcript (checked; falls back to raw if the LLM changed too much) |
 | 4 | **Import file** | `python pipeline.py labelstudio` | CPU | metadata → Label Studio tasks, pre-filled with the cleaned text |
-| 5 | **Upload to Label Studio + review** | `python3 labelstudio/ls_upload.py <part>`, then in Label Studio | script, then **a person** | import file → ready project; listen, correct, mark correct / corrected / reject |
+| 5 | **Upload to Label Studio + review** | upload: automatic at the end of `python pipeline.py next` (by hand: `python3 labelstudio/ls_upload.py <part>`); review: in Label Studio | script, then **a person** | import file → ready project; listen, correct, mark correct / corrected / reject |
 | 6 | **Export** | Label Studio → Export → JSON | a person | reviews → export file in `data/labelstudio_export/` |
 | 7 | **Build dataset** | `python pipeline.py dataset` | CPU | export → final parquet files (2 per source) + NeMo manifest |
 | 8 | **Upload** | `python pipeline.py upload` | network | parquet files → Hugging Face dataset repos |
 
-Stages 5–8 need a person. The same stage numbers are used everywhere in this file.
+**One command does stages 0–5 up to the review:** `python pipeline.py next` (details in the next section).
+The review itself (stage 5) and stages 6–8 need a person. The same stage numbers are used everywhere in this file.
+
+### One command: from download to Label Studio review
+
+```bash
+# 1. Label Studio must be running (see stage 5), then, from the project folder with the venv active:
+python pipeline.py next              # the LLM fix uses the chain (Gemini -> OrcaRouter -> Groq -> Gemma -> Ollama)
+python pipeline.py next --gemma      # the LLM fix uses ONLY local Gemma  (or --gemini / --orcarouter / --groq / --ollama)
+```
+
+What this one command does, in order:
+
+| # | Step | Same as running |
+|---|---|---|
+| 0 | downloads the **next** source file from Hugging Face | `python pipeline.py download` |
+| 1 | extracts the audio (WAV) and creates the metadata JSON | `python pipeline.py extract` |
+| 2 | transcribes every clip with Parakeet (GPU) | `python pipeline.py transcribe` |
+| 3 | LLM fix: the chain, or only the model you chose | `python pipeline.py fix` (`--gemma` …) |
+| 4 | builds the Label Studio import file | `python pipeline.py labelstudio` |
+| 5 | uploads it to Label Studio: project, labeling screen, audio folder, tasks, pre-filled text | `python3 labelstudio/ls_upload.py <file>` |
+
+When it ends, open Label Studio: the project `tanglish-dataset_<file>` is ready for the review.
+
+- **Interrupted** (LLM quota, Ctrl+C, error)? Continue **that file** - do not run `next` again, it would download the
+  following file:
+  `python pipeline.py --parquet data/input_parquet/<file>.parquet` (add the same `--gemma` etc. if you used one).
+  Finished work is skipped, so it continues where it stopped.
+- **Label Studio upload skipped or failed?** The run still ends normally; the import file is ready, and the last lines
+  say why and print the command to upload it later. It is skipped while clips still have fix status `error`
+  (a project is never updated once it has tasks): run the same command again so those clips are retried first.
+- **Do not want the Label Studio upload** (for example to correct the text first): add `--no-ls-upload`.
+- **Test runs** with `--limit N` never upload to Label Studio.
 
 ### Which command to run
 
 | Command | Stages | Use it to |
 |---|---|---|
-| `python pipeline.py next` | 0–4 | **start the next source file**: downloads one file, then prepares it for review |
-| `python pipeline.py --parquet data/input_parquet/<file>.parquet` | 1–4 | **continue an interrupted file** (finished work is skipped) |
+| `python pipeline.py next` | 0–5 | **ONE COMMAND for the next source file**: download, extract, transcribe, LLM fix, import file, upload to Label Studio - then the review can start |
+| `python pipeline.py next --gemma` | 0–5 | the same, but the LLM fix uses **only** that model (see the options below) |
+| `python pipeline.py --parquet data/input_parquet/<file>.parquet` | 1–5 | **continue an interrupted file** (finished work is skipped) |
 | `python pipeline.py download` | 0 | only download the next file |
 | `python pipeline.py <stage> --parquet …` | one | run one stage: `extract`, `transcribe`, `fix`, `labelstudio` or `dataset` |
-| `python pipeline.py` | 1–4 | run on **every** parquet in `data/input_parquet/` |
-| `python3 labelstudio/ls_upload.py <part>` | 5 | **upload the import file to Label Studio** (`pipeline.py` does not do this) |
+| `python pipeline.py` | 1–5 | run on **every** parquet in `data/input_parquet/` |
+| `python pipeline.py next --no-ls-upload` | 0–4 | stop after the import file; Label Studio is not touched |
+| `python3 labelstudio/ls_upload.py <part>` | 5 | upload an import file to Label Studio by hand (the one command above already does it) |
 | `python pipeline.py upload --parquet data/input_parquet/<file>.parquet` | 8 | **upload the final parquet files to Hugging Face** (token from `.env`) |
+
+### Choosing the LLM for the fix stage
+
+Add **one** of these options to `next`, to `python pipeline.py` or to `fix`:
+
+| Option | The fix stage uses |
+|---|---|
+| *(none)* | the chain from `config.yaml` (`codeswitch.chain`): Gemini → OrcaRouter → Groq → local Gemma → Ollama; when one runs out of quota the next takes over |
+| `--gemini` | only the Gemini models |
+| `--orcarouter` | only DeepSeek on OrcaRouter |
+| `--groq` | only Groq |
+| `--gemma` | only local Gemma (its server starts and stops by itself) |
+| `--ollama` | only local Ollama (`ollama serve` must be running) |
+
+`--gemma` is short for `--backend gemma` (both work). With one model there is no fallback: if it runs out of
+quota, the run stops and you continue later with the same command. Two of these options together are an error.
 
 ### Routine for each source file
 
 One source file at a time, whenever you want the next one:
 
-1. `python pipeline.py next` - downloads one file and runs stages 1–4 on it, then stops.
+1. Start Label Studio (`tmux attach -t ls`, or start it as in stage 5), then run
+   `python pipeline.py next` (or `python pipeline.py next --gemma`, etc.). It downloads one file, runs stages 1–4,
+   and uploads the import file to Label Studio.
 2. If it stopped part-way (LLM quota, Ctrl+C), continue **that file** with `--parquet` as in the table. Don't run
    `next` again: once the download is finished, `next` moves on to the following file.
-3. Start Label Studio and upload the file with `python3 labelstudio/ls_upload.py <part>` (stage 5).
-4. Review in Label Studio and export the result (stages 5–6).
-5. `python pipeline.py dataset --parquet data/input_parquet/<file>.parquet` (stage 7).
-6. `python pipeline.py upload --parquet data/input_parquet/<file>.parquet` (stage 8).
+   - **Label Studio upload skipped or failed:** the import file is still ready. The run says why and prints the
+     `ls_upload.py` command to run. It skips the upload while clips still have fix status `error`, because a
+     Label Studio project is never updated once it has tasks: run the same command again first, so the text is final.
+   - With `--limit` (a test run) nothing is uploaded to Label Studio.
+3. Review in Label Studio and export the result (stages 5–6).
+4. `python pipeline.py dataset --parquet data/input_parquet/<file>.parquet` (stage 7).
+5. `python pipeline.py upload --parquet data/input_parquet/<file>.parquet` (stage 8).
 
 ## Step by step: one source file from start to finish
 
@@ -97,7 +152,7 @@ Do this in every new terminal. Keys and tokens are read from `.env` automaticall
 
 ```bash
 python pipeline.py download                        # only download
-python pipeline.py next                            # or: download, then stages 1-4 on that file
+python pipeline.py next                            # or: download, then stages 1-5 on that file (one command)
 ```
 
 - **What it does:** downloads **one** file per run from
@@ -168,16 +223,19 @@ python pipeline.py labelstudio --parquet data/input_parquet/<file>.parquet
 
 ### Stage 5 – Upload to Label Studio and review
 
-The upload is one command, but a separate one: `python pipeline.py labelstudio` (stage 4) only creates the import file.
+`python pipeline.py next` (or `python pipeline.py --parquet …`) uploads the import file to Label Studio by itself at
+the end, if Label Studio is running. Running stages one by one, `python pipeline.py labelstudio` (stage 4) only
+creates the import file; then upload it with step 2 below.
 
-**1. Start Label Studio** in a second terminal (or tmux) from the project folder, and leave it running:
+**1. Start Label Studio** before `python pipeline.py next`, in a second terminal (or tmux) from the project folder, and leave it running:
 
 ```bash
 source ../env.sh                                   # if you use env.sh: keeps the projects in labelstudio-data/
 PORT=8090 LS_BIN=../venvs/labelstudio/bin/label-studio bash labelstudio/start_labelstudio.sh
 ```
 
-**2. Upload the import file** in the first terminal:
+**2. Upload the import file** - only if the pipeline did not do it (you used `--no-ls-upload`, ran stage 4 alone, or
+the upload was skipped or failed):
 
 ```bash
 python3 labelstudio/ls_upload.py <part>            # e.g. 00004; no argument = every import file
@@ -393,9 +451,10 @@ Everything under `data/` is git-ignored.
 ## Run
 
 ```bash
-python pipeline.py next            # download the next source file + stages 1-4 on it
-python pipeline.py --limit 16      # quick test on 16 clips
-python pipeline.py                 # stages 1-4 on every parquet in data/input_parquet
+python pipeline.py next            # ONE COMMAND: download the next source file + stages 1-4 + Label Studio upload
+python pipeline.py next --gemma    # the same, LLM fix with only local Gemma (--gemini | --orcarouter | --groq | --ollama)
+python pipeline.py --limit 16      # quick test on 16 clips (no Label Studio upload)
+python pipeline.py                 # stages 1-4 + Label Studio upload on every parquet in data/input_parquet
 python pipeline.py transcribe      # or one stage: download | extract | transcribe | fix | labelstudio | dataset
 python pipeline.py fix --backend gemma --thinking off --batch-size 6    # fix stage options: see "LLM clean-up"
 ```
@@ -451,6 +510,7 @@ Options for the fix stage (they can be combined):
 | Option | Effect |
 |---|---|
 | `--backend NAME` | use one provider instead of the whole chain: `gemini` / `orcarouter` / `groq` / `gemma` / `ollama` |
+| `--gemini` `--orcarouter` `--groq` `--gemma` `--ollama` | short for `--backend NAME`; also work with `next` and with `python pipeline.py` |
 | `--batch-size N` | clips per LLM request for this run (overrides `codeswitch.batch_size`) - see [Batch size](#batch-size) |
 | `--thinking off\|budget\|full` | Gemma's thinking for this run (overrides `codeswitch.gemma.thinking`) - see [Thinking](#thinking-gemma) |
 | `--limit N` | only the first N clips of each parquet (for testing) |
@@ -494,6 +554,20 @@ until python pipeline.py fix --parquet data/input_parquet/<file>.parquet; do ech
 # 6. check from the normal terminal that it is still running
 pgrep -af "pipeline.py fix"
 ```
+
+**The whole one command overnight** (download → … → Label Studio upload) works the same way. Download first, so a
+retry never fetches another file, then loop on that file (Label Studio must be running in its own tmux session `ls`):
+
+```bash
+tmux new -s run                                    # then steps 2 above (cd + activate)
+python pipeline.py download                        # prints the new file name, e.g. zhagaram_train-00006-of-00097
+until python pipeline.py --parquet data/input_parquet/<file>.parquet; do echo "waiting 30 min"; sleep 1800; done
+# or with one model only:  until python pipeline.py --parquet data/input_parquet/<file>.parquet --gemma; do ...
+# Ctrl+B, then D = leave it running | pgrep -af "pipeline.py" = check | tmux attach -t run = back
+```
+
+Don't put `next` inside `until`: every retry would download another file. In the morning `imported N tasks` followed by
+`done in N min` means the project is in Label Studio and the review can start.
 
 **When can the laptop be turned off?** When step 6 prints a line with `pipeline.py fix`. If it prints nothing, the fix is
 not running: go back with `tmux attach -t fix` and read the message (often Enter was not pressed after pasting).
@@ -951,9 +1025,11 @@ cd ~/projects/Parakeet_Tamil_Kili
 source parakeet-tamil-kili/.venv/bin/activate
 
 # I. stage 0: get the next source file (one per run; data/download_state.json = last one)
-python pipeline.py next                            # download + stages 1-4 in one go -> then continue at R
+# start Label Studio first (R; once: S), then ONE COMMAND does stages 0-5 -> then continue at U (review)
+python pipeline.py next                            # LLM fix = the chain
+python pipeline.py next --gemma                    # LLM fix = only Gemma (or --gemini / --orcarouter / --groq / --ollama)
 python pipeline.py --parquet data/input_parquet/<file>.parquet    # continue that file if "next" was interrupted
-python pipeline.py download                        # or: only download, then K, L, N, Q one by one
+python pipeline.py download                        # or: only download, then K, L, N, Q, T one by one
 
 # J. (optional) quick test
 python pipeline.py --limit 16
@@ -996,7 +1072,7 @@ nano .env                                          # add these 2 lines (token la
 # LABEL_STUDIO_TOKEN=<paste token>
 # LABEL_STUDIO_URL=http://localhost:8090
 
-# T. one command: create project "tanglish-dataset_<file>" + labeling setup (label_config.xml)
+# T. (only when running stages one by one; "next" already did this) create project "tanglish-dataset_<file>" + labeling setup (label_config.xml)
 #    + audio Local files storage (no Sync) + import tasks + "Use predictions to prelabel tasks" on
 python3 labelstudio/ls_upload.py <part>            # e.g. 00003; no argument = every import file
                                                    # a project that already has tasks is skipped (no duplicates)
