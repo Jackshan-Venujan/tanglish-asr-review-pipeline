@@ -5,7 +5,9 @@ Input: an export from Label Studio (Export > "JSON" or "JSON-MIN") placed in dat
 1. For each reviewed task (matched by data.record_id) the metadata JSON gets
      "reviewed_transcript", "review_status" (correct / corrected / reject), "reviewer", "reviewed_at".
    The latest non-cancelled annotation wins.
-2. Every reviewed record that is not rejected and has text goes into the dataset:
+2. Every reviewed record that is not rejected and has text goes into the dataset, and so does every clip the
+   Claude review routed auto_ok (modules/claude_review.py, modules/holdback.py): its text is Claude's
+   "fixed_transcript", with no Label Studio review (a review, if one was made anyway, wins):
      <dataset_dir>/<stem>/manifest.jsonl
                       NeMo training manifest: {"audio_filepath", "duration", "text", "id", ...metadata}
      <dataset_dir>/<prefix>-NNNNNN-of-TTTTTT.parquet
@@ -21,6 +23,9 @@ equal size, numbered as one series over all sources with 6 digits:
 e.g. mydata-00001-of-00097 -> mydata-000002-of-000194, mydata-000003-of-000194.
 <prefix> is config.yaml dataset.name_prefix (e.g. tanglish_train); when unset, the source file's own prefix.
 A part over `max_parquet_mb` stops the build with an error. Each build replaces only that source's own parts.
+
+Held-back clips (route needs_manual, see modules/holdback.py) are not in these parts. After the final review they
+are built with build_manual_dataset into <prefix>_manual-NNNNNN-of-NNNNNN.parquet (as many parts as the size needs).
 """
 from __future__ import annotations
 
@@ -152,7 +157,7 @@ def _value(r: dict, col: str, root: Path):
         wav = root / r["audio_path"]
         return {"bytes": wav.read_bytes(), "path": wav.name}
     if col == "tanglish_transcript":
-        return r["reviewed_transcript"].strip()
+        return final_text(r)
     if col == "duration":
         return r["duration_sec"]
     return r.get("metadata", {}).get(col)
@@ -191,35 +196,25 @@ def _schema(records: list[dict], columns: list[str], created_by: str | None) -> 
     return pa.schema(fields, metadata=meta)
 
 
-def build_dataset(metadata_path: str | Path, dataset_dir: str | Path, root: str | Path,
-                  rows_per_group: int = 64, parts_per_file: int = 2, max_parquet_mb: float = 400,
-                  columns: list[str] | None = None, created_by: str | None = None,
-                  name_prefix: str | None = None) -> dict:
-    """Write manifest.jsonl + the source's `parts_per_file` parquet parts for reviewed, non-rejected records."""
-    metadata_path, root, dataset_dir = Path(metadata_path), Path(root), Path(dataset_dir)
-    stem = metadata_path.stem
-    names = part_names(stem, parts_per_file, name_prefix)
-    out_dir = dataset_dir / stem
-    out_dir.mkdir(parents=True, exist_ok=True)
-    records = read_json(metadata_path)
-    keep = [r for r in records
-            if r.get("review_status") in ("correct", "corrected") and (r.get("reviewed_transcript") or "").strip()]
-    counts = {s: sum(1 for r in records if r.get("review_status") == s) for s in ("correct", "corrected", "reject")}
-    counts["unreviewed"] = sum(1 for r in records if not r.get("review_status"))
-
-    manifest = out_dir / "manifest.jsonl"
-    with open(manifest, "w", encoding="utf-8") as f:
+def _write_manifest(path: Path, keep: list[dict], root: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
         for r in keep:
             f.write(json.dumps({
                 "audio_filepath": str((root / r["audio_path"]).resolve()),
                 "duration": r["duration_sec"],
-                "text": r["reviewed_transcript"].strip(),
+                "text": final_text(r),
                 "id": r["id"],
                 **{k: v for k, v in r.get("metadata", {}).items() if k not in ("text", "duration")},
             }, ensure_ascii=False) + "\n")
 
+
+def _write_parts(keep: list[dict], names: list[str], dataset_dir: Path, root: Path, columns: list[str] | None,
+                 created_by: str | None, max_parquet_mb: float, rows_per_group: int, remove: list[Path]) -> list[dict]:
+    """Split `keep` into len(names) parts of about equal audio size and write them. Everything is checked before
+    any file is deleted; then the files in `remove` are deleted and the parts written."""
     sizes = [(root / r["audio_path"]).stat().st_size for r in keep]
-    groups = _split(keep, sizes, parts_per_file)
+    groups = _split(keep, sizes, len(names))
     limit = max_parquet_mb * 2**20
     pos = 0
     for name, part in zip(names, groups):  # check before writing anything (3 % kept for parquet overhead)
@@ -228,14 +223,10 @@ def build_dataset(metadata_path: str | Path, dataset_dir: str | Path, root: str 
         if part_bytes > limit * 0.97:
             raise ValueError(f"{name} would be ~{part_bytes / 2**20:.0f} MB, over max_parquet_mb={max_parquet_mb}: "
                              f"raise parts_per_file in config.yaml (this renumbers every file)")
-
     columns = columns or DEFAULT_COLUMNS
     schema = _schema(keep, columns, created_by) if keep else None  # checked before any file is deleted
-
-    for old in out_dir.glob("*.parquet"):  # files from the earlier per-folder layout
-        old.unlink()
-    for name in names:  # only this source's own parts are replaced
-        (dataset_dir / name).unlink(missing_ok=True)
+    for old in remove:
+        old.unlink(missing_ok=True)
     files = []
     for name, part in zip(names, groups) if keep else []:
         path = dataset_dir / name
@@ -248,10 +239,79 @@ def build_dataset(metadata_path: str | Path, dataset_dir: str | Path, root: str 
                     writer.write_table(pa.Table.from_pydict(
                         {c: [_value(r, c, root) for r in batch] for c in columns}, schema=schema))
         files.append({"file": name, "rows": len(part), "mb": round(path.stat().st_size / 2**20, 1)})
-    files.sort(key=lambda f: f["file"])
+    return sorted(files, key=lambda f: f["file"])
 
+
+def _human_ok(r: dict) -> bool:
+    return r.get("review_status") in ("correct", "corrected") and bool((r.get("reviewed_transcript") or "").strip())
+
+
+def _auto_ok(r: dict) -> bool:
+    """Claude marked it auto_ok and nobody reviewed it in Label Studio: Claude's text goes in as it is."""
+    return (r.get("route") == "auto_ok" and bool(r.get("claude_checked")) and not r.get("review_status")
+            and bool((r.get("fixed_transcript") or "").strip()))
+
+
+def final_text(r: dict) -> str:
+    """The text that is published: the Label Studio review if there is one, else Claude's text (auto_ok)."""
+    return (r["reviewed_transcript"] if _human_ok(r) else r["fixed_transcript"]).strip()
+
+
+def _kept(records: list[dict]) -> list[dict]:
+    return [r for r in records if _human_ok(r) or _auto_ok(r)]
+
+
+def build_dataset(metadata_path: str | Path, dataset_dir: str | Path, root: str | Path,
+                  rows_per_group: int = 64, parts_per_file: int = 2, max_parquet_mb: float = 400,
+                  columns: list[str] | None = None, created_by: str | None = None,
+                  name_prefix: str | None = None) -> dict:
+    """Write manifest.jsonl + the source's `parts_per_file` parquet parts for reviewed, non-rejected records.
+    Clips held back for manual correction (route needs_manual) are not in these parts: see build_manual_dataset."""
+    metadata_path, root, dataset_dir = Path(metadata_path), Path(root), Path(dataset_dir)
+    stem = metadata_path.stem
+    names = part_names(stem, parts_per_file, name_prefix)
+    out_dir = dataset_dir / stem
+    records = read_json(metadata_path)
+    keep = [r for r in _kept(records) if r.get("route") != "needs_manual"]
+    counts = {s: sum(1 for r in records if r.get("review_status") == s and r.get("route") != "needs_manual")
+              for s in ("correct", "corrected", "reject")}
+    counts["held_back"] = sum(1 for r in records if r.get("route") == "needs_manual")
+    counts["auto_ok"] = sum(1 for r in records if _auto_ok(r))
+    counts["unreviewed"] = sum(1 for r in records if not r.get("review_status") and not r.get("route"))
+
+    manifest = out_dir / "manifest.jsonl"
+    _write_manifest(manifest, keep, root)
+    files = _write_parts(keep, names, dataset_dir, root, columns, created_by, max_parquet_mb, rows_per_group,
+                         remove=[*out_dir.glob("*.parquet"), *(dataset_dir / n for n in names)])
     hours = sum(r["duration_sec"] for r in keep) / 3600
-    print(f"  review status: {counts}")
+    print(f"  review status: {counts}  (auto_ok = Claude's text, no Label Studio; "
+          "held_back = in data/manual_correction, published at the end)")
+    print(f"  dataset: {len(keep)} clips ({hours:.2f} h) -> {manifest}")
+    for f in files:
+        print(f"    {f['file']}  {f['rows']} rows  {f['mb']} MB")
+    return {"kept": len(keep), "hours": hours, "parquet_files": files, **counts}
+
+
+def build_manual_dataset(clip_files: list[Path], dataset_dir: str | Path, root: str | Path, prefix: str,
+                         rows_per_group: int = 64, max_parquet_mb: float = 400, columns: list[str] | None = None,
+                         created_by: str | None = None) -> dict:
+    """The held-back clips (data/manual_correction/*/clips.json), reviewed in the final project ->
+    <prefix>_manual-NNNNNN-of-NNNNNN.parquet, as many parts as needed to stay under max_parquet_mb."""
+    from .holdback import manual_part_names, parts_needed
+
+    root, dataset_dir = Path(root), Path(dataset_dir)
+    records = [r for f in clip_files for r in read_json(f)]
+    keep = _kept(records)
+    counts = {s: sum(1 for r in records if r.get("review_status") == s) for s in ("correct", "corrected", "reject")}
+    counts["unreviewed"] = sum(1 for r in records if not r.get("review_status"))
+    total = sum((root / r["audio_path"]).stat().st_size for r in keep)
+    names = manual_part_names(prefix, parts_needed(total, max_parquet_mb))
+    manifest = dataset_dir / "manual_correction" / "manifest.jsonl"
+    _write_manifest(manifest, keep, root)
+    files = _write_parts(keep, names, dataset_dir, root, columns, created_by, max_parquet_mb, rows_per_group,
+                         remove=list(dataset_dir.glob(f"{prefix}_manual-*.parquet")))
+    hours = sum(r["duration_sec"] for r in keep) / 3600
+    print(f"  manual clips from {len(clip_files)} source files - review status: {counts}")
     print(f"  dataset: {len(keep)} clips ({hours:.2f} h) -> {manifest}")
     for f in files:
         print(f"    {f['file']}  {f['rows']} rows  {f['mb']} MB")

@@ -56,14 +56,20 @@ def display_fields(r: dict) -> dict:
     }
 
 
-def build_tasks(metadata_path: str | Path, output_path: str | Path, root: str | Path, document_root: str | Path,
-                model_version: str = "parakeet-tamil-kili", include_untranscribed: bool = False) -> int:
+def build_tasks(metadata_path: str | Path | None, output_path: str | Path, root: str | Path,
+                document_root: str | Path, model_version: str = "parakeet-tamil-kili",
+                include_untranscribed: bool = False, records: list[dict] | None = None) -> int:
+    """Clips held back for manual correction (route needs_manual) are left out: they get their own project at
+    the end. `records` instead of a file: used for that final project (clips from many source files)."""
     root, document_root = Path(root), Path(document_root).resolve()
-    records = read_json(metadata_path)
-    tasks, missing, reviewed = [], 0, 0
+    records = read_json(metadata_path) if records is None else records
+    tasks, missing, reviewed, held = [], 0, 0, 0
     for r in records:
         if r.get("review_status"):
             reviewed += 1
+            continue
+        if metadata_path is not None and r.get("route") == "needs_manual":
+            held += 1
             continue
         raw, text = r.get("transcript"), prefill_text(r)
         if raw is None and not include_untranscribed:
@@ -101,6 +107,8 @@ def build_tasks(metadata_path: str | Path, output_path: str | Path, root: str | 
     note = f" ({missing} without transcript left out - run the transcribe stage first)" if missing else ""
     if reviewed:
         note += f" ({reviewed} already reviewed left out)"
+    if held:
+        note += f" ({held} held back for manual correction left out)"
     llm = sum(1 for t in tasks if t["data"]["llm"] == "ok")
-    print(f"  {len(tasks)} Label Studio tasks, {llm} pre-filled with the LLM text{note} -> {output_path}")
+    print(f"  {len(tasks)} Label Studio tasks, {llm} pre-filled with the corrected text (Claude or LLM){note} -> {output_path}")
     return len(tasks)

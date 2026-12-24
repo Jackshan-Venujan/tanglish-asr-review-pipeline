@@ -34,7 +34,22 @@ transcribe:
   batch_size: 8                             # halves automatically on CUDA out-of-memory
   save_every: 10                            # write JSON progress every N batches (resume-safe)
 
-# ---- stage 3: fix - the LLM that cleans the transcript before review ----
+# ---- which stages 'all' / 'next' run ----
+pipeline:
+  llm_fix: false                            # the old LLM clean-up (stage "fix") is disconnected: Claude corrects
+                                            #   the raw transcripts. true = run it before Claude again
+                                            #   (a --gemini / --groq / --gemma ... option does that for one run)
+  upload: true                              # 'all' / 'next' end with the Hugging Face upload of the new parts
+                                            #   (--no-upload for one run)
+
+# ---- stage 3: claude - Claude corrects the transcripts in a Claude Code session (modules/claude_review.py) ----
+claude_review:
+  dir: data/claude_review                   # <dir>/<parquet stem>/in_NNN.json (pipeline) + out_NNN.json (Claude)
+  batch_size: 100                           # clips per batch file
+  context_clips: 2                          # clips before / after a batch shown as context (same conversation)
+  model: claude-opus-5-5                    # written into fix_model as claude/<model>
+
+# ---- stage fix (disconnected, see pipeline.llm_fix) - the old LLM clean-up ----
 codeswitch:                                 # stage "fix": LLM clean-up before review (modules/codeswitch.py)
   chain: [gemini, orcarouter, groq, gemma, ollama]
                                             # tried in this order (and each provider's models in their order): when
@@ -94,7 +109,7 @@ codeswitch:                                 # stage "fix": LLM clean-up before r
     retries: 1                              # if Ollama is not running, give up quickly
     extra_body: {reasoning_effort: none}    # no "thinking"
 
-# ---- stage 7: dataset - the final parquet files ----
+# ---- stage 5: dataset - the final parquet files ----
 dataset:
   name_prefix: tanglish_train               # output file names: tanglish_train-NNNNNN-of-000194.parquet
                                             #   (remove it to keep the source file's prefix)
@@ -116,14 +131,18 @@ dataset:
     - segment_id
     - conversation_id
 
-# ---- stage 8: upload - the Hugging Face dataset repos (python pipeline.py upload) ----
+# ---- stage 6: upload - the Hugging Face dataset repos (end of next / all, or python pipeline.py upload) ----
 upload:                                     # token: HF_TOKEN in .env, with WRITE access to these repos
   repos:                                    # the files go to every repo listed here; the repos must already exist
     - LankaAI/tamil-english-podcast-speech-transcription
     - Venujan007/tanglish-speech-podcast-asr-dataset
   path_in_repo: ""                          # "" = top level of the repo, or a folder name such as data
 
-# ---- stage 4: labelstudio - the import file for the review ----
+# ---- stage 4: split - hold back the clips that need a person (modules/holdback.py) ----
+holdback:
+  manual_dir: data/manual_correction        # needs_manual clips: <stem>/audio/<id>.wav + <stem>/clips.json
+
+# ---- Label Studio - only for the manual correction at the end (stage M) ----
 labelstudio:
   document_root: .                          # must equal LABEL_STUDIO_LOCAL_FILES_DOCUMENT_ROOT
   model_version: parakeet-tamil-kili

@@ -3,35 +3,45 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)
 
-Turns a parquet speech dataset into a **human-reviewed Tamil / Tanglish transcript dataset**:
+Turns a parquet speech dataset into a **checked Tamil / Tanglish transcript dataset**:
 
 ```
-download → WAV + JSON → Parakeet Tamil Kili transcript (GPU) → LLM clean-up → Label Studio review → final parquet
+download → WAV + JSON → Parakeet Tamil Kili transcript (GPU) → Claude correction → split → final parquet → Hugging Face
+                                                                                     └→ clips that need a person: kept aside, corrected at the very end
 ```
 
 - **ASR:** [shrirajh/parakeet-tamil-kili](https://huggingface.co/shrirajh/parakeet-tamil-kili) (NeMo, Parakeet TDT 0.6B fine-tuned for Tamil)
-- **LLM clean-up:** writes English words that the ASR put in Tamil script in English, fixes clear Tamil spelling
-  mistakes and adds punctuation (Gemini, DeepSeek, Groq, or a local Gemma / Ollama model, with automatic fallback)
-- **Review:** Label Studio, every clip listened to and corrected by a person
+- **Correction:** Claude, in a Claude Code session: writes English words that the ASR put in Tamil script in English,
+  fixes misheard words that the sentence makes certain, Tamil spelling and punctuation, and marks every clip
+  `auto_ok` (sure) or `needs_manual` (a person must listen)
+- **Publishing:** the `auto_ok` clips go straight into the parquet files and to Hugging Face, with no Label Studio step
+- **Manual correction:** the `needs_manual` clips (audio + text) wait in `data/manual_correction/` and are reviewed by
+  a person in Label Studio once, after the last source file
 - **Output:** parquet files ready for Hugging Face, plus a NeMo training manifest
 
 Also included: a **live microphone transcriber** using the same model.
 
+> **Changed in this version:** the LLM clean-up (`fix`: Gemini → OrcaRouter → Groq → Gemma → Ollama) took too long
+> and is **disconnected** from the pipeline. Claude now does that work on the raw Parakeet text. The LLM code is still
+> there (`config.yaml → pipeline.llm_fix: true` switches it back on). Label Studio is now only used for the manual
+> correction at the end.
+
 ## Why this project
 
 Good speech datasets for **Tamil–English code-switched speech (Tanglish)** are rare, and transcribing audio by hand
-from scratch is slow. This project makes it faster: a Tamil ASR model writes a first draft, an LLM fixes the typical
-problems (English words written in Tamil script, spelling, punctuation), and a person only has to **check and
-correct** each clip instead of typing it. The result is a human-verified Tanglish speech dataset for training and
-evaluating speech-recognition models.
+from scratch is slow. This project makes it faster: a Tamil ASR model writes a first draft, Claude fixes the typical
+problems (English words written in Tamil script, misheard words, spelling, punctuation), and a person only listens to
+the clips Claude is not sure about. The result is a Tanglish speech dataset for training and evaluating
+speech-recognition models.
 
 Why each part is there:
 
 | Part | Problem it solves |
 |---|---|
 | Parakeet Tamil Kili (ASR) | typing every clip from scratch is the slowest part of building a dataset |
-| LLM clean-up | the ASR writes English words in Tamil script (ஸோ instead of *so*) and leaves out punctuation - the reviewer would otherwise fix this in almost every clip |
-| Label Studio review | ASR and LLM both make mistakes; a dataset for training must be checked by a person |
+| Claude correction | the ASR writes English words in Tamil script (ஸோ instead of *so*), mishears words and leaves out punctuation; Claude fixes what the context makes certain and says which clips it is not sure about |
+| Split (hold back) | about 3 in 4 clips are right after Claude; publishing those at once, and correcting the rest later in one go, saves most of the review time |
+| Label Studio (at the end) | the clips Claude is not sure about must be heard by a person |
 | Final parquet build | a fixed, documented format (columns, file names, sizes) that can be uploaded to Hugging Face as it is |
 
 ## How it works – the pipeline
@@ -44,98 +54,88 @@ One source parquet file goes through these stages. From stage 1 on, every stage 
 | 0 | **Download** | `python pipeline.py download` | CPU | next source parquet from Hugging Face → `data/input_parquet/` |
 | 1 | **Extract** | `python pipeline.py extract` | CPU | source parquet → one WAV per row (16 kHz mono) + metadata JSON |
 | 2 | **Transcribe** | `python pipeline.py transcribe` | GPU (Parakeet) | WAV → raw transcript |
-| 3 | **LLM fix** | `python pipeline.py fix` | LLM (Gemini → DeepSeek → Groq → local Gemma → local Ollama) | raw transcript → cleaned transcript (checked; falls back to raw if the LLM changed too much) |
-| 4 | **Import file** | `python pipeline.py labelstudio` | CPU | metadata → Label Studio tasks, pre-filled with the cleaned text |
-| 5 | **Upload to Label Studio + review** | upload: automatic at the end of `python pipeline.py next` (by hand: `python3 labelstudio/ls_upload.py <part>`); review: in Label Studio | script, then **a person** | import file → ready project; listen, correct, mark correct / corrected / reject |
-| 6 | **Export** | Label Studio → Export → JSON | a person | reviews → export file in `data/labelstudio_export/` |
-| 7 | **Build dataset** | `python pipeline.py dataset` | CPU | export → final parquet files (2 per source) + NeMo manifest |
-| 8 | **Upload** | `python pipeline.py upload` | network | parquet files → Hugging Face dataset repos |
+| 3 | **Claude correction** | `python pipeline.py claude` writes the batches; **Claude** corrects them in a Claude Code session | Claude | raw transcript → corrected text; every clip `auto_ok` or `needs_manual` |
+| 4 | **Split (hold back)** | `python pipeline.py split` | CPU | `auto_ok` clips continue; `needs_manual` clips (WAV + text) are copied to `data/manual_correction/` and wait until the end |
+| 5 | **Build dataset** | `python pipeline.py dataset` | CPU | `auto_ok` clips with Claude's text → 2 parquet files per source + NeMo manifest |
+| 6 | **Upload** | `python pipeline.py upload` | network | parquet files → Hugging Face dataset repos |
+| M | **At the very end: manual correction** | `python pipeline.py manual`, review, `dataset --manual`, `upload --manual` | **a person** | every held-back clip of every source file → one Label Studio project → `tanglish_train_manual-*.parquet` → Hugging Face |
 
-**One command does stages 0–5 up to the review:** `python pipeline.py next` (details in the next section).
-The review itself (stage 5) and stages 6–8 need a person. The same stage numbers are used everywhere in this file.
+**Two commands per source file:** `python pipeline.py next` does stages 0–3 and stops for Claude. After Claude has
+written its answers, `python pipeline.py --parquet data/input_parquet/<file>.parquet` does 3–6 (details in the next
+section). The same stage numbers are used everywhere in this file and in the log lines (`[3 claude]`, `[4 split]` …).
 
-### One command: from download to Label Studio review
+### Two commands: from download to Hugging Face
 
 ```bash
-# 1. Label Studio must be running (see stage 5), then, from the project folder with the venv active:
-python pipeline.py next              # the LLM fix uses the chain (Gemini -> OrcaRouter -> Groq -> Gemma -> Ollama)
-python pipeline.py next --gemma      # the LLM fix uses ONLY local Gemma  (or --gemini / --orcarouter / --groq / --ollama)
+# from the project folder with the venv active
+python pipeline.py next
+#   -> downloads the next file, extracts, transcribes, writes the Claude batch files, then STOPS:
+#      "20 batch files for Claude: data/claude_review/<file>/in_000.json ... in_019.json"
+
+# then, in a Claude Code session, say what the run printed, for example:
+#   "Do the Claude review of data/claude_review/zhagaram_train-00006-of-00097: follow prompts/claude_review.txt
+#    and write out_NNN.json for every in_NNN.json that has no answer yet."
+
+# then the SAME file continues (do not use "next" again, it would download the following file)
+python pipeline.py --parquet data/input_parquet/<file>.parquet
+#   -> reads Claude's answers, split (needs_manual clips to data/manual_correction/), task file
+#      (data/labelstudio_import/, same format as before), parquet files, Hugging Face
 ```
 
-What this one command does, in order:
+What the commands do, in order:
 
 | # | Step | Same as running |
 |---|---|---|
 | 0 | downloads the **next** source file from Hugging Face | `python pipeline.py download` |
 | 1 | extracts the audio (WAV) and creates the metadata JSON | `python pipeline.py extract` |
 | 2 | transcribes every clip with Parakeet (GPU) | `python pipeline.py transcribe` |
-| 3 | LLM fix: the chain, or only the model you chose | `python pipeline.py fix` (`--gemma` …) |
-| 4 | builds the Label Studio import file | `python pipeline.py labelstudio` |
-| 5 | uploads it to Label Studio: project, labeling screen, audio folder, tasks, pre-filled text | `python3 labelstudio/ls_upload.py <file>` |
+| 3 | reads Claude's answers that exist; writes batch files for the clips still to do | `python pipeline.py claude` |
+| | *stops here until Claude has answered every batch* | |
+| 4 | splits: `auto_ok` continue, `needs_manual` are copied to `data/manual_correction/<file>/` | `python pipeline.py split` |
+| 4 | writes the task file `data/labelstudio_import/tanglish-dataset_<file>.json`, the same format as with the LLM (`llm_transcript` = Claude's text) | `python pipeline.py labelstudio` |
+| 5 | builds the 2 parquet files of this source from the `auto_ok` clips | `python pipeline.py dataset` |
+| 6 | uploads them to every repo in `config.yaml → upload.repos` | `python pipeline.py upload --parquet …` |
 
-When it ends, open Label Studio: the project `tanglish-dataset_<file>` is ready for the review.
-
-- **Interrupted** (LLM quota, Ctrl+C, error)? Continue **that file** - do not run `next` again, it would download the
-  following file:
-  `python pipeline.py --parquet data/input_parquet/<file>.parquet` (add the same `--gemma` etc. if you used one).
-  Finished work is skipped, so it continues where it stopped.
-- **Label Studio upload skipped or failed?** The run still ends normally; the import file is ready, and the last lines
-  say why and print the command to upload it later. It is skipped while clips still have fix status `error`
-  (a project is never updated once it has tasks): run the same command again so those clips are retried first.
-- **Do not want the Label Studio upload** (for example to correct the text first): add `--no-ls-upload`.
-- **Test runs** with `--limit N` never upload to Label Studio.
+- **Interrupted** (Ctrl+C, error)? Run the `--parquet` command again. Finished work is skipped.
+- **A batch answer was refused** (`NOT APPLIED … out_007.json: missing [...]`): Claude left out an id, added one,
+  wrote an empty text or a status other than `auto_ok` / `needs_manual`. Nothing of that file was used. Ask Claude to
+  write that file again, then run the `--parquet` command again.
+- **Hugging Face upload failed** (token, network): the run still ends normally. The parquet files are ready in
+  `data/dataset/`, and the last lines print the `upload` command to send them later.
+- **Do not want the upload this time:** add `--no-upload` (or set `config.yaml → pipeline.upload: false`).
+- **Test runs** with `--limit N` never build or upload parquet files.
 
 ### Which command to run
 
 | Command | Stages | Use it to |
 |---|---|---|
-| `python pipeline.py next` | 0–5 | **ONE COMMAND for the next source file**: download, extract, transcribe, LLM fix, import file, upload to Label Studio - then the review can start |
-| `python pipeline.py next --gemma` | 0–5 | the same, but the LLM fix uses **only** that model (see the options below) |
-| `python pipeline.py --parquet data/input_parquet/<file>.parquet` | 1–5 | **continue an interrupted file** (finished work is skipped) |
+| `python pipeline.py next` | 0–3 | **the next source file**: download, extract, transcribe, write the Claude batches |
+| `python pipeline.py --parquet data/input_parquet/<file>.parquet` | 1–6 | **after Claude**: read its answers, split, build the parquet files, upload. Also continues an interrupted file |
+| `python pipeline.py --parquet … --no-upload` | 1–5 | the same, without the Hugging Face upload |
 | `python pipeline.py download` | 0 | only download the next file |
-| `python pipeline.py <stage> --parquet …` | one | run one stage: `extract`, `transcribe`, `fix`, `labelstudio` or `dataset` |
-| `python pipeline.py` | 1–5 | run on **every** parquet in `data/input_parquet/` |
-| `python pipeline.py next --no-ls-upload` | 0–4 | stop after the import file; Label Studio is not touched |
-| `python3 labelstudio/ls_upload.py <part>` | 5 | upload an import file to Label Studio by hand (the one command above already does it) |
-| `python pipeline.py upload --parquet data/input_parquet/<file>.parquet` | 8 | **upload the final parquet files to Hugging Face** (token from `.env`) |
-
-### Choosing the LLM for the fix stage
-
-Add **one** of these options to `next`, to `python pipeline.py` or to `fix`:
-
-| Option | The fix stage uses |
-|---|---|
-| *(none)* | the chain from `config.yaml` (`codeswitch.chain`): Gemini → OrcaRouter → Groq → local Gemma → Ollama; when one runs out of quota the next takes over |
-| `--gemini` | only the Gemini models |
-| `--orcarouter` | only DeepSeek on OrcaRouter |
-| `--groq` | only Groq |
-| `--gemma` | only local Gemma (its server starts and stops by itself) |
-| `--ollama` | only local Ollama (`ollama serve` must be running) |
-
-`--gemma` is short for `--backend gemma` (both work). With one model there is no fallback: if it runs out of
-quota, the run stops and you continue later with the same command. Two of these options together are an error.
+| `python pipeline.py <stage> --parquet …` | one | run one stage: `extract`, `transcribe`, `claude`, `split`, `labelstudio` (task file), `dataset` or `upload` |
+| `python pipeline.py` | 1–6 | run on **every** parquet in `data/input_parquet/` |
+| `python pipeline.py upload --parquet data/input_parquet/<file>.parquet` | 6 | upload the 2 parquet files of that source again (token from `.env`) |
+| `python pipeline.py manual` | M | **at the very end:** every held-back clip → one Label Studio project |
+| `python pipeline.py dataset --manual` | M | after that review: `tanglish_train_manual-*.parquet` |
+| `python pipeline.py upload --manual` | M | upload only the manual-correction files |
+| `python pipeline.py fix --parquet …` | – | the old LLM clean-up, **not in the chain any more** (see [LLM clean-up](#llm-clean-up-disconnected-fix)) |
 
 ### Routine for each source file
 
-One source file at a time, whenever you want the next one:
-
-1. Start Label Studio (`tmux attach -t ls`, or start it as in stage 5), then run
-   `python pipeline.py next` (or `python pipeline.py next --gemma`, etc.). It downloads one file, runs stages 1–4,
-   and uploads the import file to Label Studio.
-2. If it stopped part-way (LLM quota, Ctrl+C), continue **that file** with `--parquet` as in the table. Don't run
-   `next` again: once the download is finished, `next` moves on to the following file.
-   - **Label Studio upload skipped or failed:** the import file is still ready. The run says why and prints the
-     `ls_upload.py` command to run. It skips the upload while clips still have fix status `error`, because a
-     Label Studio project is never updated once it has tasks: run the same command again first, so the text is final.
-   - With `--limit` (a test run) nothing is uploaded to Label Studio.
-3. Review in Label Studio and export the result (stages 5–6).
-4. `python pipeline.py dataset --parquet data/input_parquet/<file>.parquet` (stage 7).
-5. `python pipeline.py upload --parquet data/input_parquet/<file>.parquet` (stage 8).
+1. `python pipeline.py next`. It downloads one file, runs stages 1–3 and stops with the batch files for Claude.
+2. In a Claude Code session, give Claude the sentence the run printed. Claude writes `out_000.json`, `out_001.json` …
+   next to the `in_NNN.json` files.
+3. `python pipeline.py --parquet data/input_parquet/<file>.parquet`: Claude's answers are read in, the
+   `needs_manual` clips go to `data/manual_correction/<file>/`, the 2 parquet files are built and uploaded.
+   If it says `still to do: N`, some batch is missing or was refused: back to 2 for those files.
+4. Next source file: back to 1. The held-back clips pile up in `data/manual_correction/`; they are done once, after
+   the last source file (see [Manual correction at the end](#manual-correction-at-the-end-held-back-clips)).
 
 ## Step by step: one source file from start to finish
 
 Each stage below processes one source file. Replace `<file>` with its name without `.parquet`, for example
-`zhagaram_train-00004-of-00097`. If you leave out `--parquet`, the stage runs on every parquet in
+`zhagaram_train-00006-of-00097`. If you leave out `--parquet`, the stage runs on every parquet in
 `data/input_parquet/`. When a stage finishes, check its log line (counts, hours of audio, file sizes) before going to
 the next one.
 
@@ -152,7 +152,7 @@ Do this in every new terminal. Keys and tokens are read from `.env` automaticall
 
 ```bash
 python pipeline.py download                        # only download
-python pipeline.py next                            # or: download, then stages 1-5 on that file (one command)
+python pipeline.py next                            # or: download, then stages 1-3 on that file
 ```
 
 - **What it does:** downloads **one** file per run from
@@ -190,114 +190,102 @@ python pipeline.py transcribe --parquet data/input_parquet/<file>.parquet
 - **Check:** the log reports no clips left without a transcript. Lower `--batch-size` if the GPU runs out of
   memory.
 
-### Stage 3 – Clean up with the LLM
+### Stage 3 – Claude correction
 
 ```bash
-python pipeline.py fix --parquet data/input_parquet/<file>.parquet                    # whole model chain
-python pipeline.py fix --parquet data/input_parquet/<file>.parquet --backend gemma    # or one model, e.g. local Gemma
+python pipeline.py claude --parquet data/input_parquet/<file>.parquet   # part of both commands; alone if you like
 ```
 
-- **What it does:** sends the raw transcripts to the LLM, which writes English words in English and fixes
-  Tamil spelling and punctuation. Each answer is checked; one that changed too much is not used. See
-  [LLM clean-up](#llm-clean-up-stage-3-fix) for each model, batch size and thinking, and
-  [LLM fallback chain](#llm-fallback-chain) for how the model is chosen.
-- **Local Gemma:** nothing to start. When the cloud models are out of quota or unavailable, `fix` starts the Gemma
-  server itself, and stops it when the stage ends ([Local Gemma](#local-gemma-gemma_serverpy)).
-- **Output:** `fixed_transcript` and `fix_status` (`ok` / `fallback` / `error`) in `data/metadata/<file>.json`.
-- **Check:** the `fix status` line in the log. Clips marked `error` are retried when you run the stage again;
-  clips marked `fallback` start from the raw text in Label Studio.
-- **Long run, laptop off:** run it inside tmux, see
-  [Run it overnight with tmux](#run-it-overnight-with-tmux-laptop-off).
+There is no Anthropic API key in `.env`, so Claude does not run inside the pipeline. The pipeline and a Claude Code
+session hand files to each other:
 
-### Stage 4 – Build the Label Studio import file
+| File | Written by | Content |
+|---|---|---|
+| `data/claude_review/<file>/in_NNN.json` | the pipeline | 100 consecutive clips: `id`, `conv` (conversation), `raw` (Parakeet text), plus `context_before` / `context_after` (the clips around the batch) |
+| `data/claude_review/<file>/out_NNN.json` | Claude | for every clip: `text` (corrected), `status` (`auto_ok` / `needs_manual`), `changes`, `suggestions`, `listen` |
+
+- **What Claude does** (rules in `prompts/claude_review.txt`): English words in Tamil script → English
+  (ஸோ → so), English word + Tamil suffix → `phone-ல`, misheard words that the sentence makes certain
+  (கெடிச்சி → கழிச்சி, seat capital → seed capital), clear Tamil spelling mistakes, punctuation `. , ?` only. It
+  never translates, rephrases, fixes grammar, or adds or drops words. A correction it is not 95 % sure of is not
+  made: it becomes a `suggestion`, and the clip is `needs_manual`.
+- **Tamil film titles** are written in Tamil script (Kadal → கடல், Master → மாஸ்டர்). A heard title that is not a real
+  film is corrected only when exactly one real film sounds the same **and** fits the clues in the conversation
+  (director, actors, year). No such film, two candidates, or clues that don't fit: the clip goes to manual correction
+  with the likely title as a suggestion. The LLM prompt (`prompts/codeswitch.txt`) has the same rule.
+- **How to ask Claude:** the run prints the sentence to use, for example
+  "Do the Claude review of data/claude_review/zhagaram_train-00006-of-00097: follow prompts/claude_review.txt and
+  write out_NNN.json for every in_NNN.json that has no answer yet."
+- **Reading the answers:** the next run (`--parquet …`, or `claude`) checks each `out_NNN.json`: every id exactly
+  once, a text for each, a valid status. A file that fails is refused as a whole (`NOT APPLIED`) and must be written
+  again. Correcting an answer file later is fine: the changed clips are read in again.
+- **Extra safety:** a clip is made `needs_manual` even when Claude said `auto_ok` if it has a suggestion or a listen
+  note, or if its word count moved a lot from the raw text (words added or dropped). Nobody hears an `auto_ok` clip
+  before it is published.
+- **What it writes per clip:** `fixed_transcript` (Claude's text), `fix_model: claude/claude-opus-5-5`,
+  `claude_checked: true`, `claude_status`, `claude_suggestions`, `manual_check` (what to listen for) and
+  `claude_review` (the answer as Claude wrote it).
+- **Settings:** `config.yaml → claude_review` (`batch_size`, `context_clips`, `model`).
+- **Check:** `reviewed: auto_ok N, needs_manual M | still to do: 0`. While clips are still to do, the run stops here
+  and nothing is split or published.
+
+### Stage 4 – Split: hold back the clips that need a person
 
 ```bash
-python pipeline.py labelstudio --parquet data/input_parquet/<file>.parquet
+python pipeline.py split --parquet data/input_parquet/<file>.parquet   # part of the second command; alone if you like
 ```
 
-- **What it does:** turns the metadata into Label Studio tasks, each pre-filled with the cleaned text (or the
-  raw text where the LLM fell back). Clips already reviewed are left out.
-- **Output:** `data/labelstudio_import/tanglish-dataset_<file>.json` - the file `ls_upload.py` uploads in stage 5.
-  From Windows it is at `\\wsl.localhost\Ubuntu\home\<user>\projects\Parakeet_Tamil_Kili\data\labelstudio_import\`.
-- **Check:** the log line `N Label Studio tasks, M pre-filled with the LLM text`.
+- **What it does:** gives every clip a `route`. A clip is `needs_manual` when Claude said so, when it has a
+  `manual_check` note or `claude_suggestions`, or when it has no correction. All others are `auto_ok`.
+- **needs_manual clips** are copied to `data/manual_correction/<file>/`: `audio/<id>.wav` (a copy) and `clips.json`
+  (the text, `manual_reason`, the suggestions). They are left out of this file's dataset.
+- **Safe to re-run;** a clip that is `needs_manual` stays so. Nothing is deleted.
+- **Check:** the log line `auto_ok N (into the dataset) | needs_manual M -> data/manual_correction/<file>`.
+  Example, part 00005: 1,445 auto_ok, 555 needs_manual (205 MB).
 
-### Stage 5 – Upload to Label Studio and review
+**Task file** (`[4 task file]`, part of the second command; alone: `python pipeline.py labelstudio --parquet …`):
+`data/labelstudio_import/tanglish-dataset_<file>.json`, the **same format as with the LLM** - only the text now
+comes from Claude:
 
-`python pipeline.py next` (or `python pipeline.py --parquet …`) uploads the import file to Label Studio by itself at
-the end, if Label Studio is running. Running stages one by one, `python pipeline.py labelstudio` (stage 4) only
-creates the import file; then upload it with step 2 below.
+| Field | Content |
+|---|---|
+| `llm_transcript` | Claude's corrected text (the text that is published) |
+| `auto_transcript` | the raw Parakeet text |
+| `llm` | `ok` |
+| `listen` | empty (clips with something to listen for are held back, not in this file) |
+| `predictions[0].result[0].value.text` | Claude's text again (the Label Studio pre-fill) |
+| `record_id`, `audio`, `info`, `file_name`, `duration`, … | as before |
 
-**1. Start Label Studio** before `python pipeline.py next`, in a second terminal (or tmux) from the project folder, and leave it running:
+It holds the `auto_ok` clips only, and is **not uploaded to Label Studio**: it is there to read or search. The
+parquet files are built from the metadata JSON, with the same text. (To review it in Label Studio anyway:
+`python3 labelstudio/ls_upload.py <file>`, then `dataset --export …`.)
+
+### Stage 5 – Build the dataset
 
 ```bash
-source ../env.sh                                   # if you use env.sh: keeps the projects in labelstudio-data/
-PORT=8090 LS_BIN=../venvs/labelstudio/bin/label-studio bash labelstudio/start_labelstudio.sh
+python pipeline.py dataset --parquet data/input_parquet/<file>.parquet   # part of the second command
 ```
 
-**2. Upload the import file** - only if the pipeline did not do it (you used `--no-ls-upload`, ran stage 4 alone, or
-the upload was skipped or failed):
-
-```bash
-python3 labelstudio/ls_upload.py <part>            # e.g. 00004; no argument = every import file
-```
-
-- **What it does:** creates the project, sets up the labeling screen and the audio folder, imports the tasks, turns on
-  the pre-filled text, and prints the project link.
-- **Needs (once):** `LABEL_STUDIO_TOKEN` and `LABEL_STUDIO_URL=http://localhost:8090` in `.env`. Create the token in
-  Label Studio: avatar → Account & Settings → Personal Access Token.
-- **Check:** the log line `imported N tasks (M pre-filled)`.
-- **`Cannot reach Label Studio`:** it is not running, or `LABEL_STUDIO_URL` has the wrong port.
-- **`project already has N tasks - skipped`:** nothing was uploaded. The script never changes a project that has tasks,
-  so finish all text corrections and re-run stage 4 **before** uploading. To replace tasks that are already there, see
-  "Re-importing a rebuilt tasks file" in [Label Studio review](#label-studio-review).
-
-**3. Review:** open the link, listen to every clip, correct the text and mark it **correct / corrected / reject**.
-
-- **Do first:** filter the `listen` column on "is not empty". These are the clips in `data/manual_correction needed.txt`;
-  the `LISTEN:` note above the audio says what to check.
-- **Also:** filter the `llm` column on `fallback` and `error` to find the clips that start from the raw text.
-
-### Stage 6 – Export the review
-
-In the project: **Export → JSON**. If the browser runs on your laptop and the project on a server (HPC), copy the file
-over **from the laptop** (Windows PowerShell, not the VS Code terminal):
-
-```powershell
-scp -C "C:\Users\<you>\Downloads\<export>.json" <ssh-host>:<project folder>/data/labelstudio_export/
-
-scp -C "$HOME\Downloads\<export>.json" hpc-ssh:/home/sdvn_ssh/venujan/tanglish-train-data/Parakeet_Tamil_Kili/data/labelstudio_export/
-
-scp -C "C:\Users\H.S.Thishon\Downloads\project-4-at-2026-12-20-17-35-0b81da5c.json" hpc-ssh:/home/sdvn_ssh/venujan/tanglish-train-data/Parakeet_Tamil_Kili/data/labelstudio_export/
-```
-
-- **`<ssh-host>`:** the `Host` name in the laptop's `~/.ssh/config`, the same one VS Code uses.
-- **Output:** `data/labelstudio_export/project-<n>-at-<date>.json`.
-- **Check:** `ls -lt data/labelstudio_export/` shows the new file on top. You can export part-way through the review;
-  unreviewed clips are simply left out of the dataset.
-
-### Stage 7 – Build the dataset
-
-```bash
-python pipeline.py dataset --parquet data/input_parquet/<file>.parquet
-python pipeline.py dataset --parquet data/input_parquet/<file>.parquet --export data/labelstudio_export/<export>.json
-
-for eg:
-python pipeline.py dataset --parquet data/input_parquet/zhagaram_train-00004-of-00097.parquet --export data/labelstudio_export/project-4-at-2026-12-20-17-35-0b81da5c.json
-```
-
-- **What it does:** copies the reviewed text back into the metadata JSON and builds the final dataset from the
-  kept clips. Without `--export` it uses the newest file in `data/labelstudio_export/`.
+- **What it does:** builds the final dataset of this source from its `auto_ok` clips, with Claude's text as
+  `tanglish_transcript`. Held-back clips are not in it.
+- **The 2 parquet files of a source are smaller** than a full source (only its `auto_ok` clips); the names stay the
+  same (`tanglish_train-000012-of-000194.parquet` …).
 - **Output:** 2 parquet files in `data/dataset/` (see [Final dataset](#final-dataset) for the names), a NeMo
   manifest in `data/dataset/<file>/manifest.jsonl` and a summary in `data/dataset/summary.json`.
-- **Check:** the log line `N reviews applied, M tasks not reviewed yet`, and the clip counts in `summary.json`.
+- **Check:** `review status: {…, 'held_back': …, 'auto_ok': …}` and the 2 file names with rows and MB.
+- **Older files** (00003, 00004, reviewed in Label Studio before this change): `dataset` by name still reads their
+  Label Studio export, as before (`--export data/labelstudio_export/<export>.json`, or the newest one).
 
-### Stage 8 – Upload to Hugging Face
+### Stage 6 – Upload to Hugging Face
 
 ```bash
 python pipeline.py upload --dry-run --parquet data/input_parquet/<file>.parquet   # check only, sends nothing
 python pipeline.py upload --parquet data/input_parquet/<file>.parquet             # upload to every repo in the list
 python pipeline.py upload --parquet data/input_parquet/<file>.parquet --repo <user>/<repo>   # to this repo only
 ```
+
+The second command (`--parquet …` after Claude) ends with this upload by itself; the lines above are for sending
+again or by hand.
 
 How it knows what to upload and where:
 
@@ -331,6 +319,71 @@ upload:
   `Upload tanglish_train-000008-of-000194.parquet`. The number comes from the file name.
 - **Never upload** `manifest.jsonl`: it contains local paths. This command leaves it out.
 - **Check:** the files are listed on the repo's **Files** tab.
+
+## Manual correction at the end (held-back clips)
+
+Do this once, after the last source file has been through stages 0–6. Until then the clips just wait in
+`data/manual_correction/` (one folder per source file, each with its own WAV copies and `clips.json`).
+
+```bash
+# 1. start Label Studio (see "Label Studio" below), then one project with every held-back clip
+python pipeline.py manual                      # project "tanglish-dataset_manual_correction"
+python pipeline.py manual --no-ls-upload       # or only the import file, upload later with ls_upload.py
+
+# 2. review in Label Studio: listen, correct, correct / corrected / reject (here reject = left out for good)
+#    the LISTEN: note above the audio says why the clip was held back and which words to check
+
+# 3. export (Export -> JSON, copy to data/labelstudio_export/ as below), then build the files
+python pipeline.py dataset --manual            # newest export, or add --export data/labelstudio_export/<file>.json
+
+# 4. upload them
+python pipeline.py upload --manual --dry-run   # check only
+python pipeline.py upload --manual
+```
+
+- **Output:** `data/dataset/tanglish_train_manual-000001-of-00000N.parquet` (as many parts as needed to stay under
+  `max_parquet_mb`), with the same columns as the other files, and `data/dataset/manual_correction/manifest.jsonl`.
+- **The review results** are written into each `data/manual_correction/<file>/clips.json`. You can export part-way,
+  run step 3, and run it again later: the files are rebuilt from all reviews so far.
+- **One project, built once:** the upload skips a project that already has tasks. Run `manual` after **all** source
+  files are split, or new held-back clips will not get into the project.
+- **Settings:** `config.yaml → holdback.manual_dir`.
+
+### Label Studio: start, upload, export
+
+**Start Label Studio** in a second terminal (or tmux) from the project folder, and leave it running:
+
+```bash
+source ../env.sh                                   # if you use env.sh: keeps the projects in labelstudio-data/
+PORT=8090 LS_BIN=../venvs/labelstudio/bin/label-studio bash labelstudio/start_labelstudio.sh
+```
+
+**Upload by hand** (only if `manual` did not do it: `--no-ls-upload`, or Label Studio was not running):
+
+```bash
+python3 labelstudio/ls_upload.py data/labelstudio_import/tanglish-dataset_manual_correction.json
+```
+
+- **What it does:** creates the project, sets up the labeling screen and the audio folders, imports the tasks, turns
+  on the pre-filled text, and prints the project link.
+- **Needs (once):** `LABEL_STUDIO_TOKEN` and `LABEL_STUDIO_URL=http://localhost:8090` in `.env`. Create the token in
+  Label Studio: avatar → Account & Settings → Personal Access Token.
+- **`Cannot reach Label Studio`:** it is not running, or `LABEL_STUDIO_URL` has the wrong port.
+- **`project already has N tasks - skipped`:** nothing was uploaded. The script never changes a project that has
+  tasks. To replace them, see "Re-importing a rebuilt tasks file" in [Label Studio review](#label-studio-review).
+
+**Export:** in the project, **Export → JSON**. If the browser runs on your laptop and the project on a server (HPC),
+copy the file over **from the laptop** (Windows PowerShell, not the VS Code terminal):
+
+```powershell
+scp -C "C:\Users\<you>\Downloads\<export>.json" <ssh-host>:<project folder>/data/labelstudio_export/
+
+scp -C "$HOME\Downloads\<export>.json" hpc-ssh:/home/sdvn_ssh/venujan/tanglish-train-data/Parakeet_Tamil_Kili/data/labelstudio_export/
+```
+
+- **`<ssh-host>`:** the `Host` name in the laptop's `~/.ssh/config`, the same one VS Code uses.
+- **Output:** `data/labelstudio_export/project-<n>-at-<date>.json`.
+- **Check:** `ls -lt data/labelstudio_export/` shows the new file on top.
 
 ## Results so far
 
@@ -375,7 +428,7 @@ uv pip install --python ../venvs/labelstudio/bin/python "label-studio==1.23.2" "
 cp .env.example .env          # then edit .env:  GEMINI_API_KEY=...  ORCAROUTER_API_KEY=...  GROQ_API_KEY=...
 #    an LLM provider without a key is simply left out; the order is set in config.yaml -> codeswitch.chain
 #    HF_TOKEN=hf_...  Hugging Face token: download (accept the source dataset's terms first, see stage 0)
-#                     and upload (needs WRITE access to your dataset repos, see stage 8)
+#                     and upload (needs WRITE access to your dataset repos, see stage 6)
 
 # 5. (optional) local Gemma 4 12B in its own venv - the kili venv's transformers is too old for it
 uv venv ../venvs/gemma --python 3.12
@@ -399,7 +452,7 @@ The model (~2.5 GB) downloads automatically from Hugging Face on the first trans
 cd ~/projects/Parakeet_Tamil_Kili
 source parakeet-tamil-kili/.venv/bin/activate     # keys and tokens come from .env automatically
 
-# in a second terminal, when reviewing (from the project folder):
+# in a second terminal, only for the manual correction at the end (from the project folder):
 source ../env.sh                                  # if you use env.sh: keeps Label Studio's data in labelstudio-data/
 PORT=8090 LS_BIN=../venvs/labelstudio/bin/label-studio bash labelstudio/start_labelstudio.sh   # then open http://localhost:8090
 ```
@@ -422,28 +475,31 @@ data/metadata/<parquet>.json                     one record per row: id, audio_p
         ▼
 data/metadata/<parquet>.json                     + transcript, transcript_model   (same file, updated in place)
         │
-        │  3. fix          modules/codeswitch.py + prompts/codeswitch.txt  (LLM, resumable)
+        │  3. claude       modules/claude_review.py + prompts/claude_review.txt
+        │                  data/claude_review/<parquet>/in_NNN.json  ──▶ Claude Code session ──▶ out_NNN.json
         ▼
-data/metadata/<parquet>.json                     + fixed_transcript, fix_status (ok / fallback / error), fix_note
-        │
-        │  4. labelstudio  modules/labelstudio.py
+data/metadata/<parquet>.json                     + fixed_transcript, claude_checked, claude_status, manual_check,
+        │                                          claude_suggestions, claude_review
+        │  4. split        modules/holdback.py
+        ├──────────────────────────────────────▶ data/manual_correction/<parquet>/audio/*.wav + clips.json
+        │  route: auto_ok                                (needs_manual: waits for the end, stage M)
+        │  5. dataset      modules/build_dataset.py
         ▼
-data/labelstudio_import/tanglish-dataset_<parquet>.json   tasks pre-filled with the LLM text (raw text shown alongside);
-        │                                        clips already reviewed are left out
-        │  5. review in Label Studio  →  6. Export JSON
-        ▼
-data/labelstudio_export/<export>.json
-        │
-        │  7. dataset      modules/build_dataset.py
-        ▼
-data/metadata/<parquet>.json                     + reviewed_transcript, review_status, reviewer, reviewed_at
 data/dataset/<prefix>-NNNNNN-of-TTTTTT.parquet   final dataset (see "Final dataset")
 data/dataset/<parquet>/manifest.jsonl            NeMo training manifest (local paths - do not publish)
 data/dataset/summary.json
         │
-        │  8. upload       modules/upload.py (only the parquet files)
+        │  6. upload       modules/upload.py (only the parquet files)
         ▼
-your Hugging Face dataset repo
+your Hugging Face dataset repos
+
+At the very end (M): data/manual_correction/*/clips.json → python pipeline.py manual → one Label Studio project
+→ review → export → dataset --manual → data/dataset/<prefix>_manual-NNNNNN-of-NNNNNN.parquet → upload --manual
+
+        also after 4:  labelstudio  modules/labelstudio.py → data/labelstudio_import/tanglish-dataset_<parquet>.json
+                       (same task format as with the LLM, llm_transcript = Claude's text; to read, not uploaded)
+
+Disconnected (run by name only): fix (LLM clean-up, modules/codeswitch.py).
 ```
 
 Everything under `data/` is git-ignored.
@@ -451,24 +507,29 @@ Everything under `data/` is git-ignored.
 ## Run
 
 ```bash
-python pipeline.py next            # ONE COMMAND: download the next source file + stages 1-4 + Label Studio upload
-python pipeline.py next --gemma    # the same, LLM fix with only local Gemma (--gemini | --orcarouter | --groq | --ollama)
-python pipeline.py --limit 16      # quick test on 16 clips (no Label Studio upload)
-python pipeline.py                 # stages 1-4 + Label Studio upload on every parquet in data/input_parquet
-python pipeline.py transcribe      # or one stage: download | extract | transcribe | fix | labelstudio | dataset
-python pipeline.py fix --backend gemma --thinking off --batch-size 6    # fix stage options: see "LLM clean-up"
+python pipeline.py next            # download the next source file + stages 1-3, then stop for Claude
+python pipeline.py --parquet data/input_parquet/<file>.parquet   # after Claude: stages 3-6 (split, parquet, upload)
+python pipeline.py --limit 16      # quick test on 16 clips (never builds or uploads parquet files)
+python pipeline.py                 # stages 1-6 on every parquet in data/input_parquet
+python pipeline.py transcribe      # or one stage: download | extract | transcribe | claude | split | dataset | upload
+python pipeline.py manual          # at the very end: the held-back clips -> one Label Studio project
 ```
 
 Re-running is safe: WAVs that exist are kept, finished records are skipped, and transcripts / reviews are never
 lost. Ctrl+C saves progress; run the same command to continue. `--overwrite` redoes the work.
 `--batch-size N` overrides the config for one run: for `transcribe` it is clips per GPU batch
-(`transcribe.batch_size`; a CUDA out-of-memory error halves it automatically), for `fix` clips per LLM request
-(`codeswitch.batch_size`).
+(`transcribe.batch_size`; a CUDA out-of-memory error halves it automatically). The Claude batch size is
+`config.yaml → claude_review.batch_size`.
 
 The source columns used (id, audio, metadata) are set in `config.yaml` (`extract`, `dataset.columns`) - change them
 for a dataset with other column names.
 
-## LLM clean-up (stage 3, `fix`)
+## LLM clean-up (disconnected, `fix`)
+
+> **Not part of the pipeline any more:** it took too long, and Claude now does this work (stage 3). Everything below
+> still works when you run `python pipeline.py fix` by name. To put it back in front of Claude, set
+> `config.yaml → pipeline.llm_fix: true`, or add `--gemini` / `--orcarouter` / `--groq` / `--gemma` / `--ollama` to
+> `next` or `--parquet …` for one run. Claude then also sees the LLM's text (`"text"` in the batch files).
 
 The LLM rewrites every English-origin word written in Tamil script in English (ஸோ → so, பஸ்ல → bus-ல), fixes clear
 Tamil spelling mistakes (spoken Tamil is kept) and adds punctuation. It must not translate, add, drop or reorder
@@ -555,19 +616,14 @@ until python pipeline.py fix --parquet data/input_parquet/<file>.parquet; do ech
 pgrep -af "pipeline.py fix"
 ```
 
-**The whole one command overnight** (download → … → Label Studio upload) works the same way. Download first, so a
-retry never fetches another file, then loop on that file (Label Studio must be running in its own tmux session `ls`):
+**Transcription overnight** (download → extract → transcribe → Claude batch files) works the same way; it stops by
+itself when the batch files are written:
 
 ```bash
 tmux new -s run                                    # then steps 2 above (cd + activate)
-python pipeline.py download                        # prints the new file name, e.g. zhagaram_train-00006-of-00097
-until python pipeline.py --parquet data/input_parquet/<file>.parquet; do echo "waiting 30 min"; sleep 1800; done
-# or with one model only:  until python pipeline.py --parquet data/input_parquet/<file>.parquet --gemma; do ...
+python pipeline.py next                            # prints the batch files for Claude at the end
 # Ctrl+B, then D = leave it running | pgrep -af "pipeline.py" = check | tmux attach -t run = back
 ```
-
-Don't put `next` inside `until`: every retry would download another file. In the morning `imported N tasks` followed by
-`done in N min` means the project is in Label Studio and the review can start.
 
 **When can the laptop be turned off?** When step 6 prints a line with `pipeline.py fix`. If it prints nothing, the fix is
 not running: go back with `tmux attach -t fix` and read the message (often Enter was not pressed after pasting).
@@ -583,7 +639,7 @@ tmux attach -t fix
 
 | You see | Meaning | What to do |
 |---|---|---|
-| `done in N min` | finished | `python pipeline.py labelstudio --parquet data/input_parquet/<file>.parquet` (stage 4) |
+| `done in N min` | finished | `python pipeline.py --parquet data/input_parquet/<file>.parquet` (continues with the Claude batch files, stage 3) |
 | the progress bar still moving | still working | leave it running: Ctrl+B, then D |
 | `waiting 30 min` | no model could answer | nothing, it tries again by itself |
 | `timed out`, `unavailable`, `HTTP 503` | a model is overloaded | nothing, the chain retries or moves to the next model |
@@ -829,8 +885,9 @@ Gemini quota is used up for the day, start with `--backend orcarouter` or `--bac
 
 ## Label Studio review
 
-`python3 labelstudio/ls_upload.py <part>` does steps 2–5 for you (see stage 5 above); follow them only to set up a
-project by hand.
+Label Studio is only used for the [manual correction at the end](#manual-correction-at-the-end-held-back-clips)
+(and was used for the older files 00003 and 00004). `python pipeline.py manual` does steps 2–5 for you; follow them
+only to set up a project by hand.
 
 1. Start it from the project folder: `PORT=8090 LS_BIN=../venvs/labelstudio/bin/label-studio bash labelstudio/start_labelstudio.sh`, open http://localhost:8090 (from Windows too).
    `LS_BIN` tells the script where Label Studio is installed (it only looks in `~/venvs/labelstudio` by itself).
@@ -872,7 +929,7 @@ Delete Project: it also removes the labeling interface, storage and prelabel set
 
 ## Final dataset
 
-`python pipeline.py dataset` (newest export) or `python pipeline.py dataset --export data/labelstudio_export/<file>.json`
+`python pipeline.py dataset --parquet data/input_parquet/<file>.parquet` (part of the second command)
 
 **Files.** Each source file `<prefix>-NNNNN-of-TTTTT.parquet` becomes exactly 2 parts of about equal size, numbered as
 one series over all sources with 6 digits and named with `config.yaml → dataset.name_prefix` (`tanglish_train`):
@@ -894,13 +951,13 @@ Each build replaces only that source's own parts. The build stops (nothing writt
 | 1 | `original_filename` | from the source |
 | 2 | `language_style` | from the source |
 | 3 | `audio` | WAV bytes + file name, 16 kHz mono (loads as `Audio` in `datasets`) |
-| 4 | `tanglish_transcript` | **the final reviewed transcript** |
+| 4 | `tanglish_transcript` | **the final transcript**: Claude's text (`auto_ok` clips), or the Label Studio review (manual-correction files, older files) |
 | 5–6 | `start_sec`, `end_sec` | from the source |
 | 7 | `duration` | clip length in seconds |
 | 8–10 | `tanglish_score`, `acoustic_ta_prob`, `acoustic_en_prob` | from the source |
 | 11–12 | `segment_id`, `conversation_id` | from the source |
 
-The raw ASR text, the LLM text and the review status stay in `data/metadata/*.json` only. Each parquet file also
+The raw ASR text, Claude's notes and the routes stay in `data/metadata/*.json` only. Each parquet file also
 carries hidden file metadata `created_by` (`config.yaml → dataset.created_by`):
 
 ```bash
@@ -945,18 +1002,21 @@ transcribe stage on a 6 GB GPU.
 | `modules/config.py` | loads config.yaml, resolves paths |
 | `modules/jsonio.py` | UTF-8, atomic JSON read / write |
 | `modules/download.py` | stage 0 – download the next source file |
-| `modules/upload.py` | stage 8 – upload the final parquet files to Hugging Face |
+| `modules/upload.py` | stage 6 – upload the final parquet files to Hugging Face |
+| `modules/claude_review.py` | stage 3 – writes the Claude batch files, checks and reads Claude's answers into the metadata |
+| `modules/holdback.py` | stage 4 – route every clip `auto_ok` / `needs_manual`, copy the needs_manual ones to `data/manual_correction/` |
 | `modules/extract_parquet.py` | stage 1 – extract |
 | `modules/transcribe.py` | stage 2 – transcribe |
-| `modules/local_server.py` | stage 3 – starts and stops the local Gemma server |
-| `modules/codeswitch.py` | stage 3 – LLM clean-up, model fallback chain and `--eval` |
+| `modules/local_server.py` | `fix` (disconnected) – starts and stops the local Gemma server |
+| `modules/codeswitch.py` | `fix` (disconnected) – LLM clean-up, model fallback chain and `--eval` |
 | `gemma_server.py` | local Gemma 4 12B server for the fix stage (runs in `../venvs/gemma`; thinking off / budget / full) |
-| `prompts/codeswitch.txt` | the LLM instructions and examples |
-| `modules/labelstudio.py` | stage 4 – Label Studio import file |
-| `modules/build_dataset.py` | stage 7 – final dataset |
+| `prompts/codeswitch.txt` | the LLM instructions and examples (`fix`, disconnected) |
+| `prompts/claude_review.txt` | stage 3 – Claude's instructions: English words, suffixes, misheard words, spelling, punctuation; mark each clip `auto_ok` / `needs_manual`; input / output format of the batch files |
+| `modules/labelstudio.py` | stage M – Label Studio import file |
+| `modules/build_dataset.py` | stage 5 – final dataset (and the manual-correction files) |
 | `labelstudio/label_config.xml` | Label Studio labeling interface |
 | `labelstudio/start_labelstudio.sh` | starts Label Studio with local file serving |
-| `labelstudio/ls_upload.py` | stage 5 – one command: import file → Label Studio project (labeling setup, audio storage, tasks, prelabel); token in `.env` as `LABEL_STUDIO_TOKEN` |
+| `labelstudio/ls_upload.py` | stage M – one command: import file → Label Studio project (labeling setup, audio storage, tasks, prelabel); token in `.env` as `LABEL_STUDIO_TOKEN` |
 | `live/server.py`, `live/index.html` | live microphone transcriber |
 
 ## Licence
@@ -1024,14 +1084,11 @@ python check_env.py
 cd ~/projects/Parakeet_Tamil_Kili
 source parakeet-tamil-kili/.venv/bin/activate
 
-# I. stage 0: get the next source file (one per run; data/download_state.json = last one)
-# start Label Studio first (R; once: S), then ONE COMMAND does stages 0-5 -> then continue at U (review)
-python pipeline.py next                            # LLM fix = the chain
-python pipeline.py next --gemma                    # LLM fix = only Gemma (or --gemini / --orcarouter / --groq / --ollama)
-python pipeline.py --parquet data/input_parquet/<file>.parquet    # continue that file if "next" was interrupted
-python pipeline.py download                        # or: only download, then K, L, N, Q, T one by one
+# I. the next source file: download + stage 1 extract + stage 2 transcribe + stage 3 Claude batch files, then stop
+python pipeline.py next
+python pipeline.py download                        # or: only download, then K, L, N one by one
 
-# J. (optional) quick test
+# J. (optional) quick test (never builds or uploads parquet files)
 python pipeline.py --limit 16
 
 # K. stage 1: extract audio
@@ -1040,26 +1097,33 @@ python pipeline.py extract --parquet data/input_parquet/<file>.parquet
 # L. stage 2: transcribe
 python pipeline.py transcribe --parquet data/input_parquet/<file>.parquet
 
-# M. local Gemma: nothing to start - the fix stage starts and stops its server by itself
+# M. (optional) overnight in tmux, laptop off (Ctrl+B then D = leave it running | tmux attach -t run = back)
+tmux new -s run                                    # then, inside it, from the project folder with the venv active:
+python pipeline.py next
 
-# N. stage 3: LLM clean-up
-python pipeline.py fix --parquet data/input_parquet/<file>.parquet
-python pipeline.py fix --parquet data/input_parquet/<file>.parquet --backend gemma --thinking off --batch-size 6
+# N. stage 3: Claude batch files -> data/claude_review/<file>/in_NNN.json ("next" already did this)
+python pipeline.py claude --parquet data/input_parquet/<file>.parquet
 
-# O. (optional) overnight in tmux, laptop off (Ctrl+B then D = leave it running | tmux attach -t fix = back)
-tmux new -s fix                                    # then, inside it, from the project folder with the venv active:
-until python pipeline.py fix --parquet data/input_parquet/<file>.parquet; do echo "waiting 30 min"; sleep 1800; done
-#    or in the background, with a log
-nohup python pipeline.py fix --parquet data/input_parquet/<file>.parquet --backend gemma > data/fix.log 2>&1 &
-tail -f data/fix.log
+# O. stage 3: in a Claude Code session, say (the run prints this sentence):
+#    "Do the Claude review of data/claude_review/<file>: follow prompts/claude_review.txt and write out_NNN.json
+#     for every in_NNN.json that has no answer yet."
 
-# P. (optional) apply the Claude review + write "manual_correction needed.txt"
-python data/claude_review/apply_review.py
+# P. after Claude: read the answers + stage 4 split + stage 5 parquet files + stage 6 Hugging Face upload
+python pipeline.py --parquet data/input_parquet/<file>.parquet
+python pipeline.py --parquet data/input_parquet/<file>.parquet --no-upload     # or without the upload
+#    "still to do: N" / "NOT APPLIED out_NNN.json" -> ask Claude to (re)write those files, then P again
 
-# Q. stage 4: build the Label Studio import file
-python pipeline.py labelstudio --parquet data/input_parquet/<file>.parquet
+# Q. check the output
+ls -lh data/dataset/ data/manual_correction/
+python -c "import pyarrow.parquet as pq; print(pq.read_schema('data/dataset/<part>.parquet').metadata[b'created_by'].decode())"
 
-# R. stage 5: start Label Studio on the HPC in tmux (keeps running after VS Code closes), port 8090
+# R. stage 6 again / by hand: upload to Hugging Face
+python pipeline.py upload --dry-run --parquet data/input_parquet/<file>.parquet   # check the token and the repos
+python pipeline.py upload --parquet data/input_parquet/<file>.parquet             # the 2 parts of this source file
+
+# S. next source file: back to I
+
+# T. Label Studio (only for ZZ): start it on the HPC in tmux (keeps running after VS Code closes), port 8090
 tmux new -s ls                                     # already exists? -> tmux attach -t ls
 cd ~/projects/Parakeet_Tamil_Kili
 source ../env.sh                                   # must show: Database ... labelstudio-data
@@ -1067,43 +1131,21 @@ PORT=8090 LS_BIN=../venvs/labelstudio/bin/label-studio bash labelstudio/start_la
 # Ctrl+B then D = leave it running | tmux attach -t ls = back | Ctrl+C then exit = stop
 # laptop: VS Code Ports tab -> forward 8090 -> open http://127.0.0.1:8090 (sign up / log in)
 
-# S. (once) API token: Label Studio -> avatar -> Account & Settings -> Personal Access Token -> Create
+# U. (once) API token: Label Studio -> avatar -> Account & Settings -> Personal Access Token -> Create
 nano .env                                          # add these 2 lines (token lasts 200 years, refreshed per run):
 # LABEL_STUDIO_TOKEN=<paste token>
 # LABEL_STUDIO_URL=http://localhost:8090
 
-# T. (only when running stages one by one; "next" already did this) create project "tanglish-dataset_<file>" + labeling setup (label_config.xml)
-#    + audio Local files storage (no Sync) + import tasks + "Use predictions to prelabel tasks" on
-python3 labelstudio/ls_upload.py <part>            # e.g. 00003; no argument = every import file
-                                                   # a project that already has tasks is skipped (no duplicates)
-
-# U. open the project link it prints (http://localhost:8090/projects/<id>/ -> use 127.0.0.1:8090 on the laptop)
-#    Data Manager: filter "listen" not empty to do the "manual_correction needed.txt" clips first
-
-# V. review: Space play, edit text, 1 correct / 2 corrected / 3 reject, Ctrl+Enter submit
-#    only submitted tasks go into the dataset; rejected ones are left out
-
-# W. stage 6: project -> Export -> JSON (downloads to the laptop) -> put it on the HPC:
+# V. export from Label Studio: project -> Export -> JSON (downloads to the laptop) -> put it on the HPC:
 mkdir -p data/labelstudio_export                   # on the HPC, once
 #    copy via ssh: run on the LAPTOP in Windows PowerShell (not the VS Code terminal, that one is on the HPC)
 #    hpc-ssh = Host in the laptop's ~/.ssh/config (Cloudflare tunnel); -C compresses, fast even for big exports
 # scp -C "C:\Users\<you>\Downloads\<export>.json" hpc-ssh:/home/sdvn_ssh/venujan/tanglish-train-data/Parakeet_Tamil_Kili/data/labelstudio_export/
-#    any file: scp -C "C:\path\to\file" hpc-ssh:/destination/folder/
-#    (VS Code drag-and-drop onto the folder also works, but is slow for files of a few MB or more)
 ls -lt data/labelstudio_export/                    # newest file on top = the one the dataset stage uses
-# each export has all reviews so far: export again any time, the newest wins
 
-# X. stage 7: build the dataset: reviews -> metadata JSON (reviewed_transcript, review_status) -> data/dataset/
-python pipeline.py dataset --parquet data/input_parquet/<file>.parquet                       # newest export
-python pipeline.py dataset --parquet data/input_parquet/<file>.parquet --export data/labelstudio_export/<export>.json
-# prints "N reviews applied, M tasks not reviewed yet"; review more -> export again -> re-run X (safe)
-# several parts = one project each: give each part its own --export
-
-# Y. check the output
-ls -lh data/dataset/
-python -c "import pyarrow.parquet as pq; print(pq.read_schema('data/dataset/<part>.parquet').metadata[b'created_by'].decode())"
-
-# Z. stage 8: upload to Hugging Face
-python pipeline.py upload --dry-run                # check the token and the repos, sends nothing
-python pipeline.py upload --parquet data/input_parquet/<file>.parquet   # the 2 parts of this source file
+# ZZ. after the LAST source file: the held-back clips (data/manual_correction/), Label Studio running (T, U)
+python pipeline.py manual                          # one Label Studio project with all of them
+#    review: Space play, 1 correct / 2 corrected / 3 reject, Ctrl+Enter -> Export JSON -> data/labelstudio_export/ (V)
+python pipeline.py dataset --manual                # -> data/dataset/tanglish_train_manual-*.parquet
+python pipeline.py upload --manual
 ```

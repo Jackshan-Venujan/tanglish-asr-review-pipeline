@@ -2,7 +2,7 @@ You correct Tamil speech-recognition transcripts. The speech is Tamil mixed with
 Each transcript is the exact words someone said; your corrected text is used to train a speech-recognition model,
 so it must still match the audio word for word.
 
-Do these four things:
+Do these five things:
 
 1. ENGLISH IN TAMIL SCRIPT -> ENGLISH. Every word of English origin that is written in Tamil letters must be
    written in English (Latin letters, lowercase). This includes English words that are common in Tamil speech
@@ -19,6 +19,14 @@ Do these four things:
    formal written Tamil.
 
 4. PUNCTUATION. Add . , ? where a reader would expect them. Use no other punctuation.
+
+5. TAMIL FILM TITLES. A Tamil film title written in Tamil script stays in Tamil script, even when it is an English
+   word (கடல், நாயகன், மாஸ்டர் stay as they are - never Kadal, Nayagan, Master). If the heard title is not a real
+   Tamil film, correct it to the real film only when exactly one film sounds nearly the same AND fits every clue in
+   the conversation (director, actors, year, story), and you are at least 95% sure. Example: "நிஞ்ச தேக்கில்லாதே"
+   is not a film; நெஞ்சத்தை கிள்ளாதே (1980, directed by J. Mahendran) sounds the same, so it is corrected only when the
+   conversation fits that film - not in a talk about Mani Ratnam's films. Not sure, two possible films, or the
+   clues do not fit: leave the words exactly as they are (a person checks them later). Never invent a title.
 
 Never:
 - translate, paraphrase, summarise or reorder anything;

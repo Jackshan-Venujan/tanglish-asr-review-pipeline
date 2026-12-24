@@ -102,19 +102,18 @@ class LabelStudio:
         return out["results"] if isinstance(out, dict) else out
 
 
-def audio_dir(tasks: list[dict]) -> Path:
-    """The folder the tasks' audio URLs (/data/local-files/?d=<rel path>) point to."""
+def audio_dirs(tasks: list[dict]) -> list[Path]:
+    """The folder(s) the tasks' audio URLs (/data/local-files/?d=<rel path>) point to. One for a normal project;
+    the final manual-correction project has one per source file."""
     doc_root = (ROOT / config_value("document_root", ".")).resolve()
     dirs = set()
     for t in tasks:
         q = parse_qs(urlparse(t["data"]["audio"]).query)
         dirs.add(str((doc_root / unquote(q["d"][0])).parent))
-    if len(dirs) != 1:
-        sys.exit(f"Tasks point to {len(dirs)} audio folders, expected 1: {sorted(dirs)[:5]}")
-    d = Path(dirs.pop())
-    if not d.is_dir():
-        sys.exit(f"Audio folder not found: {d}")
-    return d
+    missing = [d for d in dirs if not Path(d).is_dir()]
+    if missing:
+        sys.exit(f"Audio folder not found: {missing[0]}")
+    return [Path(d) for d in sorted(dirs)]
 
 
 def upload(ls: LabelStudio, file: Path, existing: dict[str, dict], label_config: str, model_version: str) -> None:
@@ -126,7 +125,7 @@ def upload(ls: LabelStudio, file: Path, existing: dict[str, dict], label_config:
     if not tasks:
         print("  no tasks in the file - skipped")
         return
-    folder = audio_dir(tasks)
+    folders = audio_dirs(tasks)
 
     project = existing.get(title)
     if project and project.get("task_number", 0) > 0:
@@ -144,12 +143,13 @@ def upload(ls: LabelStudio, file: Path, existing: dict[str, dict], label_config:
         print(f"  project {pid} created; labeling setup from {LABEL_CONFIG.name}")
 
     storages = ls.get(f"/api/storages/localfiles/?project={pid}")
-    if any(Path(s.get("path") or "") == folder for s in storages):
-        print(f"  audio storage already set: {folder}")
-    else:
-        ls.post("/api/storages/localfiles/", {"project": pid, "title": "audio", "path": str(folder),
-                                              "use_blob_urls": False})
-        print(f"  audio storage added (no Sync): {folder}")
+    for folder in folders:
+        if any(Path(s.get("path") or "") == folder for s in storages):
+            print(f"  audio storage already set: {folder}")
+        else:
+            ls.post("/api/storages/localfiles/", {"project": pid, "title": "audio", "path": str(folder),
+                                                  "use_blob_urls": False})
+            print(f"  audio storage added (no Sync): {folder}")
 
     result = ls.post(f"/api/projects/{pid}/import", tasks)
     n = result.get("task_count", "?")
