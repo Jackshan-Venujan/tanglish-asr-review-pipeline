@@ -90,9 +90,10 @@ When it ends, open Label Studio: the project `tanglish-dataset_<file>` is ready 
 | Command | Stages | Use it to |
 |---|---|---|
 | `python pipeline.py next` | 0–5 | **ONE COMMAND for the next source file**: download, extract, transcribe, LLM fix, import file, upload to Label Studio - then the review can start |
+| `python pipeline.py next --00007` | 0–5 | the same for **the file you choose** (here 00007) instead of the next one; `--index 7` also works |
 | `python pipeline.py next --gemma` | 0–5 | the same, but the LLM fix uses **only** that model (see the options below) |
 | `python pipeline.py --parquet data/input_parquet/<file>.parquet` | 1–5 | **continue an interrupted file** (finished work is skipped) |
-| `python pipeline.py download` | 0 | only download the next file |
+| `python pipeline.py download` | 0 | only download the next file (or a chosen one: `download --00007`) |
 | `python pipeline.py <stage> --parquet …` | one | run one stage: `extract`, `transcribe`, `fix`, `labelstudio` or `dataset` |
 | `python pipeline.py` | 1–5 | run on **every** parquet in `data/input_parquet/` |
 | `python pipeline.py next --no-ls-upload` | 0–4 | stop after the import file; Label Studio is not touched |
@@ -163,7 +164,11 @@ python pipeline.py next                            # or: download, then stages 1
   account in `.env` as `HF_TOKEN=hf_...` (a fine-grained token needs read access to gated repos).
 - **Which file is next:** `data/download_state.json` remembers the last finished file and each run takes the next
   number. The first run takes `start_index` (`00004`); the last file is `00096`, because the series starts at `00000`.
-  A failed download is tried again on the next run. To jump, edit `last_index` (the next run takes `last_index` + 1).
+  A failed download is tried again on the next run. To move the whole series, edit
+  `last_index` (the next run takes `last_index` + 1).
+- **Choosing a file:** add its number to `download` or `next`: `--00007` (or `--index 7`). A file that is already in
+  `data/input_parquet/` is not downloaded again. The normal order does not change: a later run without a number still
+  takes the file after `last_index`.
 - **Settings:** `config.yaml → download` (repo, file names, first file).
 - **Your own file instead:** `cp /path/to/<prefix>-NNNNN-of-NNNNN.parquet data/input_parquet/`.
 - **Check:** `ls -lh data/input_parquet/` lists the file.

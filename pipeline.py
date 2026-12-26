@@ -1,6 +1,8 @@
 """Source parquet -> WAV + JSON -> Parakeet transcripts -> LLM clean-up -> Label Studio review -> new dataset.
 
   python pipeline.py next                  # ONE COMMAND: download the next file, stages 1-4, upload to Label Studio
+  python pipeline.py next --00007          # the same for file 00007 instead of the next one (or: --index 7)
+  python pipeline.py download --00007      # only download file 00007
   python pipeline.py next --gemma          # the same, but the fix stage uses only local Gemma (no fallback chain)
                                            #   also: --gemini | --orcarouter | --groq | --ollama; none = the chain
   python pipeline.py                       # stages 1-4 + Label Studio upload on the parquet(s) already downloaded
@@ -37,6 +39,7 @@ Who does the work:  extract = CPU | transcribe = GPU | fix = LLM (cloud or local
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import time
 from pathlib import Path
@@ -48,8 +51,9 @@ STAGES = ("extract", "transcribe", "fix", "labelstudio")
 BACKENDS = ("gemini", "orcarouter", "groq", "gemma", "ollama")
 
 
-def stage_download(cfg) -> Path | None:
-    """0. The next file of the Hugging Face series -> data/input_parquet/. Remembers the last one in a state file.
+def stage_download(cfg, index: int | None = None) -> Path | None:
+    """0. The next file of the Hugging Face series (or file number `index`) -> data/input_parquet/. Remembers the last
+    one in a state file.
     Not part of 'all': re-running 'all' to continue interrupted work must not fetch another file."""
     from modules.codeswitch import load_dotenv
     from modules.download import download_next
@@ -57,7 +61,8 @@ def stage_download(cfg) -> Path | None:
     load_dotenv(cfg["root"] / ".env")  # HF_TOKEN
     print("[0 download]")
     target = Path(cfg["paths"]["input_parquet"])
-    return download_next(cfg["download"], target.parent if target.suffix == ".parquet" else target, cfg["root"])
+    return download_next(cfg["download"], target.parent if target.suffix == ".parquet" else target, cfg["root"],
+                         index=index)
 
 
 def stage_extract(cfg, parquets, args):
@@ -220,6 +225,8 @@ def main():
                          "'next' = download the next source file, then 'all' on it")
     ap.add_argument("--config", default=str(Path(__file__).with_name("config.yaml")))
     ap.add_argument("--parquet", help="a .parquet file or folder (overrides paths.input_parquet)")
+    ap.add_argument("--index", type=int, metavar="N",
+                    help="'download' / 'next': take source file number N instead of the next one; --00007 = --index 7")
     ap.add_argument("--limit", type=int, help="extract / fix only the first N rows of each parquet (for testing)")
     llm = ap.add_mutually_exclusive_group()
     llm.add_argument("--backend", choices=BACKENDS,
@@ -240,15 +247,18 @@ def main():
     ap.add_argument("--export", help="dataset stage: Label Studio export JSON (default: newest in export dir)")
     ap.add_argument("--repo", help="upload stage: send to this Hugging Face dataset repo only (default: upload.repos)")
     ap.add_argument("--dry-run", action="store_true", help="upload stage: check token and repos, send nothing")
-    args = ap.parse_args()
+    # argparse has no options that are plain numbers: --00007 -> --index=00007
+    args = ap.parse_args([re.sub(r"^--(\d+)$", r"--index=\1", a) for a in sys.argv[1:]])
+    if args.index is not None and args.stage not in ("download", "next"):
+        ap.error(f"a file number only works with 'download' or 'next', e.g. python pipeline.py next --{args.index:05d}")
 
     cfg = load_config(args.config)
     if args.stage == "upload":
         return stage_upload(cfg, args)
     if args.stage in ("download", "next"):
         if args.parquet:
-            ap.error(f"--parquet cannot be used with '{args.stage}' (it always takes the next file)")
-        new = stage_download(cfg)
+            ap.error(f"--parquet cannot be used with '{args.stage}' (choose a source file by number instead, e.g. --00007)")
+        new = stage_download(cfg, args.index)
         if args.stage == "download" or new is None:
             return
         args.parquet = str(new)
