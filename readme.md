@@ -112,7 +112,8 @@ What the commands do, in order:
 | `python pipeline.py next` | 0–3 | **the next source file**: download, extract, transcribe, write the Claude batches |
 | `python pipeline.py --parquet data/input_parquet/<file>.parquet` | 1–6 | **after Claude**: read its answers, split, build the parquet files, upload. Also continues an interrupted file |
 | `python pipeline.py --parquet … --no-upload` | 1–5 | the same, without the Hugging Face upload |
-| `python pipeline.py download` | 0 | only download the next file |
+| `python pipeline.py next --00007` | 0–3 | the same for **the file you choose** (here 00007) instead of the next one; `--index 7` also works |
+| `python pipeline.py download` | 0 | only download the next file (or a chosen one: `download --00007`) |
 | `python pipeline.py <stage> --parquet …` | one | run one stage: `extract`, `transcribe`, `claude`, `split`, `labelstudio` (task file), `dataset` or `upload` |
 | `python pipeline.py` | 1–6 | run on **every** parquet in `data/input_parquet/` |
 | `python pipeline.py upload --parquet data/input_parquet/<file>.parquet` | 6 | upload the 2 parquet files of that source again (token from `.env`) |
@@ -163,7 +164,11 @@ python pipeline.py next                            # or: download, then stages 1
   account in `.env` as `HF_TOKEN=hf_...` (a fine-grained token needs read access to gated repos).
 - **Which file is next:** `data/download_state.json` remembers the last finished file and each run takes the next
   number. The first run takes `start_index` (`00004`); the last file is `00096`, because the series starts at `00000`.
-  A failed download is tried again on the next run. To jump, edit `last_index` (the next run takes `last_index` + 1).
+  A failed download is tried again on the next run. To move the whole series, edit
+  `last_index` (the next run takes `last_index` + 1).
+- **Choosing a file:** add its number to `download` or `next`: `--00007` (or `--index 7`). A file that is already in
+  `data/input_parquet/` is not downloaded again. The normal order does not change: a later run without a number still
+  takes the file after `last_index`.
 - **Settings:** `config.yaml → download` (repo, file names, first file).
 - **Your own file instead:** `cp /path/to/<prefix>-NNNNN-of-NNNNN.parquet data/input_parquet/`.
 - **Check:** `ls -lh data/input_parquet/` lists the file.
@@ -209,7 +214,8 @@ session hand files to each other:
   (கெடிச்சி → கழிச்சி, seat capital → seed capital), clear Tamil spelling mistakes, punctuation `. , ?` only. It
   never translates, rephrases, fixes grammar, or adds or drops words. A correction it is not 95 % sure of is not
   made: it becomes a `suggestion`, and the clip is `needs_manual`.
-- **Tamil film titles** are written in Tamil script (Kadal → கடல், Master → மாஸ்டர்). A heard title that is not a real
+- **Film titles** are written in the script of their own language: a Tamil title in Tamil script (Kadal → கடல்), an
+  English title in English letters (மாஸ்டர் → Master, ஜெயிலர் → Jailer). A heard title that is not a real
   film is corrected only when exactly one real film sounds the same **and** fits the clues in the conversation
   (director, actors, year). No such film, two candidates, or clues that don't fit: the clip goes to manual correction
   with the likely title as a suggestion. The LLM prompt (`prompts/codeswitch.txt`) has the same rule.
@@ -222,9 +228,11 @@ session hand files to each other:
 - **Extra safety:** a clip is made `needs_manual` even when Claude said `auto_ok` if it has a suggestion or a listen
   note, or if its word count moved a lot from the raw text (words added or dropped). Nobody hears an `auto_ok` clip
   before it is published.
-- **What it writes per clip:** `fixed_transcript` (Claude's text), `fix_model: claude/claude-opus-5-5`,
-  `claude_checked: true`, `claude_status`, `claude_suggestions`, `manual_check` (what to listen for) and
-  `claude_review` (the answer as Claude wrote it).
+- **Saved batch by batch:** Claude runs the `claude` stage after every `out_NNN.json`, so the corrections appear in
+  `data/metadata/<file>.json` 100 clips at a time. This stage never splits, builds or uploads.
+- **What it writes per clip:** `fixed_transcript` (Claude's text), `fix_model` (`claude/<model>`), `claude_status`
+  (`auto_ok` / `needs_manual`) and `manual_check` (what to listen for, with Claude's suggestions; `null` for
+  `auto_ok`). Nothing else; what Claude changed and why stays in `out_NNN.json`.
 - **Settings:** `config.yaml → claude_review` (`batch_size`, `context_clips`, `model`).
 - **Check:** `reviewed: auto_ok N, needs_manual M | still to do: 0`. While clips are still to do, the run stops here
   and nothing is split or published.
@@ -235,11 +243,12 @@ session hand files to each other:
 python pipeline.py split --parquet data/input_parquet/<file>.parquet   # part of the second command; alone if you like
 ```
 
-- **What it does:** gives every clip a `route`. A clip is `needs_manual` when Claude said so, when it has a
-  `manual_check` note or `claude_suggestions`, or when it has no correction. All others are `auto_ok`.
+- **What it does:** copies the clips with `claude_status: needs_manual` aside; the `auto_ok` clips continue. A clip a
+  person already marked correct / corrected in Label Studio (part 00005) is not held back.
 - **needs_manual clips** are copied to `data/manual_correction/<file>/`: `audio/<id>.wav` (a copy) and `clips.json`
-  (the text, `manual_reason`, the suggestions). They are left out of this file's dataset.
-- **Safe to re-run;** a clip that is `needs_manual` stays so. Nothing is deleted.
+  (the text and `manual_check`). They are left out of this file's dataset.
+- **Safe to re-run:** reviews already in `clips.json` are kept.
+- **Readable list:** `data/manual_correction_needed_<NNNNN>.txt` has the same clips with their text and what to listen for. It is rewritten by every `split`.
 - **Check:** the log line `auto_ok N (into the dataset) | needs_manual M -> data/manual_correction/<file>`.
   Example, part 00005: 1,445 auto_ok, 555 needs_manual (205 MB).
 
@@ -478,11 +487,10 @@ data/metadata/<parquet>.json                     + transcript, transcript_model 
         │  3. claude       modules/claude_review.py + prompts/claude_review.txt
         │                  data/claude_review/<parquet>/in_NNN.json  ──▶ Claude Code session ──▶ out_NNN.json
         ▼
-data/metadata/<parquet>.json                     + fixed_transcript, claude_checked, claude_status, manual_check,
-        │                                          claude_suggestions, claude_review
+data/metadata/<parquet>.json                     + fixed_transcript, fix_model, claude_status, manual_check
         │  4. split        modules/holdback.py
         ├──────────────────────────────────────▶ data/manual_correction/<parquet>/audio/*.wav + clips.json
-        │  route: auto_ok                                (needs_manual: waits for the end, stage M)
+        │  auto_ok                                       (needs_manual: waits for the end, stage M)
         │  5. dataset      modules/build_dataset.py
         ▼
 data/dataset/<prefix>-NNNNNN-of-TTTTTT.parquet   final dataset (see "Final dataset")

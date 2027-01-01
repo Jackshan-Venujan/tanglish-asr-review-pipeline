@@ -30,6 +30,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from .codeswitch import prefill_text
+from .holdback import route
 from .jsonio import read_json, rel_path, write_json
 
 DISPLAY_FIELDS = ["file_name", "duration", "source_url", "source_title", "channel", "source_type", "category",
@@ -59,7 +60,7 @@ def display_fields(r: dict) -> dict:
 def build_tasks(metadata_path: str | Path | None, output_path: str | Path, root: str | Path,
                 document_root: str | Path, model_version: str = "parakeet-tamil-kili",
                 include_untranscribed: bool = False, records: list[dict] | None = None) -> int:
-    """Clips held back for manual correction (route needs_manual) are left out: they get their own project at
+    """Clips held back for manual correction (needs_manual) are left out: they get their own project at
     the end. `records` instead of a file: used for that final project (clips from many source files)."""
     root, document_root = Path(root), Path(document_root).resolve()
     records = read_json(metadata_path) if records is None else records
@@ -68,7 +69,7 @@ def build_tasks(metadata_path: str | Path | None, output_path: str | Path, root:
         if r.get("review_status"):
             reviewed += 1
             continue
-        if metadata_path is not None and r.get("route") == "needs_manual":
+        if metadata_path is not None and route(r) == "needs_manual":
             held += 1
             continue
         raw, text = r.get("transcript"), prefill_text(r)
@@ -85,7 +86,7 @@ def build_tasks(metadata_path: str | Path | None, output_path: str | Path, root:
             "audio": "/data/local-files/?d=" + quote(rel),
             "llm_transcript": text or "",
             "auto_transcript": raw or "",
-            "llm": r.get("fix_status") or "not run",
+            "llm": "ok" if r.get("claude_status") else r.get("fix_status") or "not run",
             "listen": f"LISTEN: {r['manual_check']}" if r.get("manual_check") else "",
             "info": "  |  ".join(f"{k}: {v}" for k, v in shown.items()),
         }

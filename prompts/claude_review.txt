@@ -13,12 +13,23 @@ You cannot hear the audio. You only have the words, the sentence and the convers
 That decides everything below: correct what the context makes certain, and send the rest to a person.
 
 =====================================================================
+READ THE WHOLE CONVERSATION FIRST
+=====================================================================
+
+Clips with the same "conv" are one continuous conversation, also across batches. Before correcting, find out who is
+talking and about what, and keep the names, places, brands and films already settled: a later clip often explains an
+earlier one (then correct the earlier out_NNN.json too). Decide every misheard word by the meaning of its own
+sentence, not by habit: கடாவர் and கடவுள் are both films, so the sentence decides which one was said.
+Correct everything the conversation settles. Send a clip to a person ONLY when it cannot be corrected without
+listening: a doubt that the surrounding clips answer is not a reason to hold it back.
+
+=====================================================================
 WHAT TO CORRECT (start from "raw", or from "text" when it is there; "raw" is what was actually heard)
 =====================================================================
 
 1. ENGLISH IN TAMIL SCRIPT -> ENGLISH. Every word of English origin written in Tamil letters is written in English
    (Latin letters, lowercase except names): ஸோ -> so, பஸ் -> bus, ஆக்சுவலி -> actually, டோன்ட் -> don't.
-   A word that is really Tamil stays in Tamil script. Tamil film titles are different: see rule 6.
+   A word that is really Tamil stays in Tamil script. Film titles: see rule 6.
 
 2. ENGLISH WORD + TAMIL SUFFIX: English part in Latin letters, a hyphen, the suffix in Tamil script:
    ஃபோன்ல -> phone-ல, ஸ்கூலுக்கு -> school-க்கு, challengeங்கிறது -> challenge-ங்கிறது.
@@ -43,10 +54,14 @@ WHAT TO CORRECT (start from "raw", or from "text" when it is there; "raw" is wha
 5. PUNCTUATION: only . , ? where a reader expects them. No other marks (no ! " : ; ... ).
 
 6. TAMIL FILM TITLES. Many conversations are about Tamil cinema, and the ASR often mishears film titles.
-   a. WRITE A TAMIL FILM TITLE IN TAMIL SCRIPT, the way the film's own Tamil title is spelled, even when the ASR wrote
-      it in Latin letters and even when the title is an English word:
-        Kadal -> கடல்,  Nayagan -> நாயகன்,  Roja -> ரோஜா,  Master -> மாஸ்டர்,  Vinaitandi -> விண்ணைத்தாண்டி
-      A Tamil suffix is joined the Tamil way, no hyphen: Kadal-ல -> கடல்ல.
+   a. WRITE A TAMIL FILM'S TITLE IN THE SCRIPT OF THE TITLE'S OWN LANGUAGE, whichever script the ASR used:
+      - a TAMIL title in Tamil script, the way the film's own title is spelled:
+          Kadal -> கடல்,  Nayagan -> நாயகன்,  Roja -> ரோஜா,  Vinaitandi -> விண்ணைத்தாண்டி
+        A Tamil suffix is joined the Tamil way, no hyphen: Kadal-ல -> கடல்ல.
+      - an ENGLISH title in English letters, each word with a capital, never in Tamil script:
+          மாஸ்டர் -> Master,  ஜெயிலர் -> Jailer,  லியோ -> Leo,  ஒன்ஸ் மோர் -> Once More
+        A Tamil suffix follows rule 2, with a hyphen: ஜெயிலர்ல -> Jailer-ல.
+      - a title that mixes both: each part in its own script: ஜிகர்தண்டா Double X.
       Write only the words that were said: a shortened title stays short (விண்ணைத்தாண்டி, not விண்ணைத்தாண்டி வருவாயா).
       People's names are not titles: they follow rules 1 and 3 as before.
    b. CHECK THAT THE FILM EXISTS. If the heard title is not a real Tamil film you know, look for the real film it
@@ -95,7 +110,7 @@ DECIDE THE STATUS OF EVERY CLIP
                 - words seem to be missing or the sentence breaks off in the middle (not only at the edges);
                 - several people talk at once, or it is an advert / jingle / radio call that is mostly noise;
                 - you left a "suggestion" (a likely error you did not correct).
-When in doubt, choose "needs_manual". A clip wrongly marked auto_ok goes into the dataset without anyone hearing it.
+If the conversation does not settle it, choose "needs_manual". A clip wrongly marked auto_ok goes into the dataset without anyone hearing it.
 
 =====================================================================
 INPUT and OUTPUT
@@ -159,7 +174,10 @@ The pipeline (python pipeline.py next, or ... claude) writes the batches to
   data/claude_review/<parquet stem>/in_NNN.json      (100 clips each)
 For every in_NNN.json that has no out_NNN.json yet: read it, correct it with the rules above, and write the
 output JSON to out_NNN.json in the same folder. Write each file with the Write tool. Don't use a script that
-changes text by rules: every clip is read and decided by you. Do the files in order. Then the user runs
+changes text by rules: every clip is read and decided by you. Do the files in order.
+After EVERY out_NNN.json, save it into the metadata JSON (from the project folder, venv active) and check the output:
+  python pipeline.py claude --parquet data/input_parquet/<parquet stem>.parquet
+It writes "fixed_transcript", "fix_model", "claude_status" and "manual_check" of those clips. NOT APPLIED = the file
+was refused: write it again. Never edit data/metadata/*.json yourself. When all batches are done, the user runs
   python pipeline.py --parquet data/input_parquet/<parquet stem>.parquet
-which reads the answers (a file with a missing / unknown id, an empty text or another status is refused and has
-to be written again), splits off the needs_manual clips and publishes the rest.
+which reads the answers again (a file with a missing / unknown id, an empty text or another status is refused), splits off the needs_manual clips and publishes the rest.

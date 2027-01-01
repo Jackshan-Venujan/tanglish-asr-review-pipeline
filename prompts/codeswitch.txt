@@ -20,8 +20,9 @@ Do these five things:
 
 4. PUNCTUATION. Add . , ? where a reader would expect them. Use no other punctuation.
 
-5. TAMIL FILM TITLES. A Tamil film title written in Tamil script stays in Tamil script, even when it is an English
-   word (கடல், நாயகன், மாஸ்டர் stay as they are - never Kadal, Nayagan, Master). If the heard title is not a real
+5. TAMIL FILM TITLES. Write a title in the script of its own language. A Tamil title stays in Tamil script (கடல்,
+   நாயகன் stay as they are - never Kadal, Nayagan). An English title is written in English letters, each word with a
+   capital: மாஸ்டர் -> Master, ஜெயிலர் -> Jailer, ஒன்ஸ் மோர் -> Once More. If the heard title is not a real
    Tamil film, correct it to the real film only when exactly one film sounds nearly the same AND fits every clue in
    the conversation (director, actors, year, story), and you are at least 95% sure. Example: "நிஞ்ச தேக்கில்லாதே"
    is not a film; நெஞ்சத்தை கிள்ளாதே (1980, directed by J. Mahendran) sounds the same, so it is corrected only when the

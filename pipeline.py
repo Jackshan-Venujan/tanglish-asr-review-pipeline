@@ -2,12 +2,14 @@
 
   python pipeline.py next                  # download the next file, extract, transcribe, write the Claude batches,
                                            #   then STOP: Claude corrects them in a Claude Code session
+  python pipeline.py next --00007          # the same for file 00007 instead of the next one (or: --index 7)
   python pipeline.py --parquet data/input_parquet/<file>.parquet
                                            # after Claude: read its answers, split (needs_manual clips ->
                                            #   data/manual_correction/), task file (data/labelstudio_import/, the
                                            #   same format as with the LLM), build the parquet parts, upload to HF
   python pipeline.py --parquet ... --no-upload   # the same, but stop after the parquet parts
   python pipeline.py download              # stage 0 only: next source parquet from Hugging Face -> data/input_parquet/
+  python pipeline.py download --00007      # only download file 00007
   python pipeline.py extract --limit 20    # one stage only (quick test on the first 20 rows)
   python pipeline.py transcribe
   python pipeline.py claude                # write the Claude batches / read Claude's answers (data/claude_review/)
@@ -38,6 +40,7 @@ Who does the work:  extract = CPU | transcribe = GPU | claude = a Claude Code se
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import time
 from pathlib import Path
@@ -50,8 +53,9 @@ OTHER_STAGES = ("manual",)
 BACKENDS = ("gemini", "orcarouter", "groq", "gemma", "ollama")
 
 
-def stage_download(cfg) -> Path | None:
-    """0. The next file of the Hugging Face series -> data/input_parquet/. Remembers the last one in a state file.
+def stage_download(cfg, index: int | None = None) -> Path | None:
+    """0. The next file of the Hugging Face series (or file number `index`) -> data/input_parquet/. Remembers the last
+    one in a state file.
     Not part of 'all': re-running 'all' to continue interrupted work must not fetch another file."""
     from modules.codeswitch import load_dotenv
     from modules.download import download_next
@@ -59,7 +63,8 @@ def stage_download(cfg) -> Path | None:
     load_dotenv(cfg["root"] / ".env")  # HF_TOKEN
     print("[0 download]")
     target = Path(cfg["paths"]["input_parquet"])
-    return download_next(cfg["download"], target.parent if target.suffix == ".parquet" else target, cfg["root"])
+    return download_next(cfg["download"], target.parent if target.suffix == ".parquet" else target, cfg["root"],
+                         index=index)
 
 
 def stage_extract(cfg, parquets, args):
@@ -146,12 +151,14 @@ def stage_claude(cfg, parquets, args):
               "  next: in a Claude Code session, say:\n"
               f'    "Do the Claude review of {rel}: follow prompts/claude_review.txt and write out_NNN.json\n'
               '     for every in_NNN.json that has no answer yet (or whose answer was NOT APPLIED)."\n'
-              f"  then continue with: python pipeline.py --parquet {_parquet_of(cfg, js)}")
+              "  Claude saves each batch into the metadata JSON with: "
+              f"python pipeline.py claude --parquet {_parquet_of(cfg, js)}\n"
+              f"  when all are done, continue with: python pipeline.py --parquet {_parquet_of(cfg, js)}")
         args.stop = True
 
 
 def stage_split(cfg, parquets, args):
-    """4. After the Claude review: route every clip auto_ok / needs_manual and copy the needs_manual ones
+    """4. After the Claude review: auto_ok clips go on to the dataset, the needs_manual ones are copied
     (WAV + text) to data/manual_correction/<stem>/. Not every clip reviewed yet -> args.stop, nothing changed."""
     from modules.holdback import not_ready, split_json
     from modules.jsonio import read_json
@@ -216,7 +223,7 @@ def stage_dataset(cfg, parquets, args):
     """5. Final parquet parts + NeMo manifest. A source file that went through the split: its auto_ok clips with
     Claude's text, no Label Studio. An older file (no split) or --export: the Label Studio export is applied first."""
     from modules.build_dataset import apply_export, build_dataset, write_summary
-    from modules.holdback import split_json
+    from modules.holdback import route, split_json
     from modules.jsonio import read_json
 
     p = cfg["paths"]
@@ -230,7 +237,7 @@ def stage_dataset(cfg, parquets, args):
         print(f"[M dataset --manual] export: {export}")
         return stage_manual_dataset(cfg, export, {**results, "export": str(export)})
     for js in _existing_jsons(cfg, parquets, "dataset"):
-        routed = any(r.get("route") for r in read_json(js))
+        routed = any(route(r) for r in read_json(js))
         print(f"[5 dataset] {js}")
         stats = None
         if args.export or (not routed and args.stage == "dataset"):  # older file, by name: Label Studio review
@@ -240,13 +247,14 @@ def stage_dataset(cfg, parquets, args):
                   f"{stats['unreviewed']} tasks not reviewed yet")
             if routed:  # rejected in Label Studio -> data/manual_correction
                 split_json(js, cfg["root"], _manual_dir(cfg))
-        elif not all(r.get("route") for r in read_json(js) if r.get("transcript")):
-            print(f"  skipped: not split yet - run: python pipeline.py --parquet {_parquet_of(cfg, js)}")
+        elif not all(route(r) for r in read_json(js) if r.get("transcript")):
+            print(f"  skipped: Claude has not reviewed every clip yet - run: python pipeline.py --parquet {_parquet_of(cfg, js)}")
             args.stop = True
             continue
         d = cfg.get("dataset", {})
         results["files"][js.stem] = {"review": stats, "dataset": build_dataset(
             js, p["dataset_dir"], cfg["root"], parts_per_file=d.get("parts_per_file", 2),
+            single_part_files=d.get("single_part_files"),
             max_parquet_mb=d.get("max_parquet_mb", 400), columns=d.get("columns"), created_by=d.get("created_by"),
             name_prefix=d.get("name_prefix"))}
     write_summary(p["dataset_dir"], results)
@@ -283,7 +291,8 @@ def stage_upload_chain(cfg, parquets, args):
         print("[6 upload] skipped: config pipeline.upload is false")
         return
     d = cfg.get("dataset", {})
-    names = [n for q in parquets for n in part_names(Path(q).stem, d.get("parts_per_file", 2), d.get("name_prefix"))]
+    names = [n for q in parquets for n in part_names(Path(q).stem, d.get("parts_per_file", 2), d.get("name_prefix"),
+                                                   d.get("single_part_files"))]
     later = " ".join(f"--parquet {q}" for q in parquets[:1]) if len(parquets) == 1 else "(per file: --parquet ...)"
     try:
         stage_upload(cfg, args, files=[Path(cfg["paths"]["dataset_dir"]) / n for n in names])
@@ -309,7 +318,8 @@ def stage_upload(cfg, args, files: list[Path] | None = None):
         files = sorted(folder.glob(f"{d.get('name_prefix') or 'dataset'}_manual-*.parquet"))
     elif args.parquet:
         files = [folder / n for q in list_parquets(args.parquet)
-                 for n in part_names(Path(q).stem, d.get("parts_per_file", 2), d.get("name_prefix"))]
+                 for n in part_names(Path(q).stem, d.get("parts_per_file", 2), d.get("name_prefix"),
+                                                   d.get("single_part_files"))]
     else:
         files = sorted(folder.glob("*.parquet"))
     missing = [f.name for f in files if not f.exists()]
@@ -346,6 +356,8 @@ def main():
                          "'next' = download the next source file, then 'all' on it")
     ap.add_argument("--config", default=str(Path(__file__).with_name("config.yaml")))
     ap.add_argument("--parquet", help="a .parquet file or folder (overrides paths.input_parquet)")
+    ap.add_argument("--index", type=int, metavar="N",
+                    help="'download' / 'next': take source file number N instead of the next one; --00007 = --index 7")
     ap.add_argument("--limit", type=int, help="extract / fix only the first N rows of each parquet (for testing)")
     llm = ap.add_mutually_exclusive_group()
     llm.add_argument("--backend", choices=BACKENDS,
@@ -371,7 +383,10 @@ def main():
     ap.add_argument("--export", help="dataset stage: Label Studio export JSON (default: newest in export dir)")
     ap.add_argument("--repo", help="upload stage: send to this Hugging Face dataset repo only (default: upload.repos)")
     ap.add_argument("--dry-run", action="store_true", help="upload stage: check token and repos, send nothing")
-    args = ap.parse_args()
+    # argparse has no options that are plain numbers: --00007 -> --index=00007
+    args = ap.parse_args([re.sub(r"^--(\d+)$", r"--index=\1", a) for a in sys.argv[1:]])
+    if args.index is not None and args.stage not in ("download", "next"):
+        ap.error(f"a file number only works with 'download' or 'next', e.g. python pipeline.py next --{args.index:05d}")
 
     cfg = load_config(args.config)
     args.stop = False
@@ -381,8 +396,8 @@ def main():
         return stage_manual(cfg, args)
     if args.stage in ("download", "next"):
         if args.parquet:
-            ap.error(f"--parquet cannot be used with '{args.stage}' (it always takes the next file)")
-        new = stage_download(cfg)
+            ap.error(f"--parquet cannot be used with '{args.stage}' (choose a source file by number instead, e.g. --00007)")
+        new = stage_download(cfg, args.index)
         if args.stage == "download" or new is None:
             return
         args.parquet = str(new)

@@ -30,6 +30,9 @@ from .jsonio import read_json, rel_path, write_json
 # is re-run, so re-extracting never throws away transcripts, LLM results or reviews.
 LATER_STAGE_FIELDS = ("transcript", "transcript_model",
                       "fixed_transcript", "fix_status", "fix_note", "fix_candidate", "fix_model",
+                      "claude_status", "manual_check",
+                      # only in files made before the fields were reduced (00005):
+                      "fix_prev", "claude_checked", "claude_suggestions", "claude_review", "route", "manual_reason",
                       "reviewed_transcript", "review_status", "reviewer", "reviewed_at")
 
 
@@ -148,7 +151,7 @@ def extract_parquet(parquet_path: str | Path, audio_dir: str | Path, metadata_di
                     }
                     old = previous.get(rid, {})
                     for k in LATER_STAGE_FIELDS:
-                        if old.get(k) is not None:
+                        if k in old and (old[k] is not None or k not in rec):
                             rec[k] = old[k]
                     records.append(rec)
                 row_idx += 1

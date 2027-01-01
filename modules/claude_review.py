@@ -10,12 +10,13 @@ There is no Anthropic API key, so Claude works in a Claude Code session on files
                                                    {"items": [{"id", "text", "status", "changes", "suggestions",
                                                                "listen"}]}
 
-The next pipeline run reads every out_NNN.json back into the metadata JSON:
-  "fixed_transcript"    Claude's text                    "fix_status": "ok", "fix_model": "claude/<model>"
-  "claude_checked"      True                             "claude_status": auto_ok | needs_manual
-  "claude_suggestions"  ["from -> to (why)", ...]        "manual_check": what a person must listen for
-  "claude_review"       the answer item as Claude wrote it (so a corrected out file is applied again)
-  "fix_prev"            the earlier text, when an LLM fix had run
+"python pipeline.py claude --parquet ..." (or the next full run) reads every out_NNN.json into the metadata JSON:
+  "fixed_transcript"    Claude's text
+  "fix_model"           "claude/<model>"
+  "claude_status"       auto_ok | needs_manual
+  "manual_check"        needs_manual: what a person must listen for, with Claude's suggestions; auto_ok: null
+Nothing else is stored: "changes" and the answer as written stay in out_NNN.json. A corrected out file is applied
+again. The fields of the old LLM fix (fix_status, fix_note, ...) are removed from a clip when Claude has done it.
 
 A clip is forced to needs_manual when Claude left a suggestion or a listen note, or when the word count moved a lot
 from the raw transcript (words added or dropped: nobody hears an auto_ok clip before it is published).
@@ -31,6 +32,8 @@ from typing import Any
 from .jsonio import read_json, write_json
 
 STATUSES = ("auto_ok", "needs_manual")
+OLD_FIELDS = ("fix_status", "fix_note", "fix_candidate", "fix_prev", "claude_checked", "claude_suggestions",
+              "claude_review", "route", "manual_reason")
 
 
 def _text_of(r: dict) -> str:
@@ -58,7 +61,7 @@ def prepare(metadata_path: str | Path, out_dir: str | Path, batch_size: int = 10
     pos = {r["id"]: k for k, r in enumerate(records)}
     written = []
     for k, group in enumerate(batches(records, batch_size)):
-        if all(r.get("claude_checked") for r in group):
+        if all(r.get("claude_status") for r in group):
             continue
         before, after = _context(records, pos, group[0], group[-1], context_clips)
         items = []
@@ -150,24 +153,27 @@ def apply(metadata_path: str | Path, out_dir: str | Path, model: str = "claude")
             if r is None:
                 stats["bad_files"][out.name] = f"{it['id']} not in {metadata_path.name}"
                 break
-            review = {k: v for k, v in it.items() if k != "id"}
-            if r.get("claude_checked") and r.get("claude_review") == review:
-                stats["unchanged"] += 1
-                continue
-            if r.get("fixed_transcript") and not str(r.get("fix_model", "")).startswith("claude/"):
-                r["fix_prev"] = {k: r.get(k) for k in ("fixed_transcript", "fix_status", "fix_note", "fix_model")}
             text = _tidy(str(it["text"]))
             suggestions, listen = _fmt(it.get("suggestions")), str(it.get("listen") or "").strip()
             notes = [n for n in (listen, _word_jump(r["transcript"], text)) if n]
-            status = "needs_manual" if it["status"] == "needs_manual" or suggestions or notes else "auto_ok"
-            r.update(fixed_transcript=text, fix_status="ok", fix_note=None, fix_model=f"claude/{model}",
-                     claude_checked=True, claude_status=status, claude_suggestions=suggestions,
-                     manual_check="; ".join(notes) or None, claude_review=review)
+            if suggestions:
+                notes.append("suggested: " + "; ".join(suggestions))
+            if it["status"] == "needs_manual" and not notes:
+                notes.append("needs listening")
+            new = {"fixed_transcript": text, "claude_status": "needs_manual" if notes else "auto_ok",
+                   "manual_check": "; ".join(notes) or None}
+            if all(r.get(k) == v for k, v in new.items()):  # fix_model stays the model that did it
+                stats["unchanged"] += 1
+                continue
+            for k in OLD_FIELDS:
+                r.pop(k, None)
+            r.update(fixed_transcript=text, fix_model=f"claude/{model}", claude_status=new["claude_status"],
+                     manual_check=new["manual_check"])
             stats["applied"] += 1
     if stats["applied"]:
         write_json(metadata_path, records)
-    clips = [r for r in records if r.get("claude_checked")]
+    clips = [r for r in records if r.get("claude_status")]
     stats["auto_ok"] = sum(r.get("claude_status") == "auto_ok" for r in clips)
     stats["needs_manual"] = len(clips) - stats["auto_ok"]
-    stats["todo"] = sum(1 for r in records if (r.get("transcript") or "").strip() and not r.get("claude_checked"))
+    stats["todo"] = sum(1 for r in records if (r.get("transcript") or "").strip() and not r.get("claude_status"))
     return stats

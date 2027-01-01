@@ -6,7 +6,9 @@ fetches one file and saves it under download.save_as. The last finished number i
     {"last_index": 4, "last_file": "zhagaram_train-00004-of-00097.parquet", "downloaded_at": "..."}
 
 The state is written only after the file is complete, so an interrupted download is tried again on the next run.
-To jump to another file, edit last_index (the next run downloads last_index + 1).
+To fetch one particular file, pass its number (python pipeline.py download --00007). That leaves the state alone, so the
+normal order is not disturbed, unless it is the file that was next anyway.
+To move the whole series, edit last_index (the next run downloads last_index + 1).
 """
 from __future__ import annotations
 
@@ -22,11 +24,15 @@ def next_index(state_file: Path, start_index: int) -> int:
     return int(read_json(state_file)["last_index"]) + 1 if state_file.exists() else start_index
 
 
-def download_next(d: dict, input_dir: str | Path, root: str | Path) -> Path | None:
-    """Download the next file of the series. Returns its path, or None when the series is finished."""
+def download_next(d: dict, input_dir: str | Path, root: str | Path, index: int | None = None) -> Path | None:
+    """Download file number `index`, or the next one of the series when it is None. Returns its path, or None when the
+    series is finished."""
     root, input_dir = Path(root), Path(input_dir)
     state_file, total = root / d["state_file"], int(d["total"])
-    i = next_index(state_file, int(d.get("start_index", 0)))
+    upcoming = next_index(state_file, int(d.get("start_index", 0)))
+    i = upcoming if index is None else index
+    if index is not None and not 0 <= index < total:
+        raise SystemExit(f"  no file {index:05d}: the series is 00000 ... {total - 1:05d}")
     if i >= total:
         print(f"  all files are downloaded (last one is {total - 1:05d}-of-{total:05d})")
         return None
@@ -52,7 +58,11 @@ def download_next(d: dict, input_dir: str | Path, root: str | Path) -> Path | No
                              "  3. run this command again") from None
         input_dir.mkdir(parents=True, exist_ok=True)
         Path(got).replace(target)
-    write_json(state_file, {"last_index": i, "last_file": target.name,
-                            "downloaded_at": time.strftime("%Y-%m-%d %H:%M:%S")})
-    print(f"  saved {target.name} ({target.stat().st_size / 2**20:.0f} MB); {total - 1 - i} files left")
+    size = f"{target.stat().st_size / 2**20:.0f} MB"
+    if i == upcoming:
+        write_json(state_file, {"last_index": i, "last_file": target.name,
+                                "downloaded_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+        print(f"  saved {target.name} ({size}); {total - 1 - i} files left")
+    else:  # picked by number: the series continues where it was
+        print(f"  saved {target.name} ({size}); the download order is unchanged")
     return target

@@ -69,8 +69,8 @@ QUOTES = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"'})
 
 
 def prefill_text(r: dict) -> str | None:
-    """The text review starts from: the LLM text when it passed the checks, else the raw Parakeet text."""
-    if r.get("fix_status") == "ok" and r.get("fixed_transcript"):
+    """The text review starts from: Claude's text, or the LLM text when it passed the checks, else the raw text."""
+    if (r.get("claude_status") or r.get("fix_status") == "ok") and r.get("fixed_transcript"):
         return r["fixed_transcript"]
     return r.get("transcript")
 
@@ -431,6 +431,7 @@ def fix_json(llm: LLM, metadata_path: str | Path, batch_size: int = 15, limit: i
     metadata_path = Path(metadata_path)
     records = read_json(metadata_path)
     todo = [r for r in records if r.get("transcript") and not r.get("review_status")  # reviewed: nothing to fix
+            and not r.get("claude_status")  # never overwrite Claude's text
             and (overwrite or r.get("fix_status") in (None, "error"))]
     if limit:
         todo = todo[:limit]

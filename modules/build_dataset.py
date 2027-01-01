@@ -6,7 +6,7 @@ Input: an export from Label Studio (Export > "JSON" or "JSON-MIN") placed in dat
      "reviewed_transcript", "review_status" (correct / corrected / reject), "reviewer", "reviewed_at".
    The latest non-cancelled annotation wins.
 2. Every reviewed record that is not rejected and has text goes into the dataset, and so does every clip the
-   Claude review routed auto_ok (modules/claude_review.py, modules/holdback.py): its text is Claude's
+   Claude review marked auto_ok (modules/claude_review.py, modules/holdback.py): its text is Claude's
    "fixed_transcript", with no Label Studio review (a review, if one was made anyway, wins):
      <dataset_dir>/<stem>/manifest.jsonl
                       NeMo training manifest: {"audio_filepath", "duration", "text", "id", ...metadata}
@@ -21,10 +21,11 @@ Parquet naming: every source file <prefix>-<i>-of-<n>.parquet is split into exac
 equal size, numbered as one series over all sources with 6 digits:
      part k of source i  ->  <prefix>-{i * parts + k:06d}-of-{n * parts:06d}.parquet
 e.g. mydata-00001-of-00097 -> mydata-000002-of-000194, mydata-000003-of-000194.
+Sources in config.yaml dataset.single_part_files have one part only; the numbers after them move down.
 <prefix> is config.yaml dataset.name_prefix (e.g. tanglish_train); when unset, the source file's own prefix.
 A part over `max_parquet_mb` stops the build with an error. Each build replaces only that source's own parts.
 
-Held-back clips (route needs_manual, see modules/holdback.py) are not in these parts. After the final review they
+Held-back clips (needs_manual, see modules/holdback.py) are not in these parts. After the final review they
 are built with build_manual_dataset into <prefix>_manual-NNNNNN-of-NNNNNN.parquet (as many parts as the size needs).
 """
 from __future__ import annotations
@@ -37,6 +38,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .codeswitch import prefill_text
+from .holdback import human_ok, route
 from .jsonio import read_json, write_json
 
 
@@ -114,17 +116,21 @@ def apply_export(export_path: str | Path, metadata_path: str | Path) -> dict:
 SOURCE_NAME = re.compile(r"^(?P<prefix>.+)-(?P<index>\d+)-of-(?P<total>\d+)$")
 
 
-def part_names(stem: str, parts: int, prefix: str | None = None) -> list[str]:
+def part_names(stem: str, parts: int, prefix: str | None = None, single: list[int] | None = None) -> list[str]:
     """Source stem (mydata-00001-of-00097) -> its output parquet names, numbered across all sources.
 
     `prefix` replaces the source's prefix (e.g. "tanglish_train" -> tanglish_train-000002-of-000194.parquet).
+    `single`: source numbers published as ONE part (config dataset.single_part_files); every later source moves
+    down by the parts they did not use. The "-of-" total stays n * parts, so published names do not change.
     """
     m = SOURCE_NAME.match(stem)
     if not m:
         raise ValueError(f"{stem}: source parquet name must look like <prefix>-00001-of-00097 to number the parts")
     i, n = int(m["index"]), int(m["total"])
     prefix = prefix or m["prefix"]
-    return [f"{prefix}-{i * parts + k:06d}-of-{n * parts:06d}.parquet" for k in range(parts)]
+    single = set(single or [])
+    first = i * parts - sum(s < i for s in single) * (parts - 1)
+    return [f"{prefix}-{first + k:06d}-of-{n * parts:06d}.parquet" for k in range(1 if i in single else parts)]
 
 
 def _split(records: list[dict], sizes: list[int], parts: int) -> list[list[dict]]:
@@ -242,42 +248,38 @@ def _write_parts(keep: list[dict], names: list[str], dataset_dir: Path, root: Pa
     return sorted(files, key=lambda f: f["file"])
 
 
-def _human_ok(r: dict) -> bool:
-    return r.get("review_status") in ("correct", "corrected") and bool((r.get("reviewed_transcript") or "").strip())
-
-
 def _auto_ok(r: dict) -> bool:
     """Claude marked it auto_ok and nobody reviewed it in Label Studio: Claude's text goes in as it is."""
-    return (r.get("route") == "auto_ok" and bool(r.get("claude_checked")) and not r.get("review_status")
+    return (route(r) == "auto_ok" and not r.get("review_status")
             and bool((r.get("fixed_transcript") or "").strip()))
 
 
 def final_text(r: dict) -> str:
     """The text that is published: the Label Studio review if there is one, else Claude's text (auto_ok)."""
-    return (r["reviewed_transcript"] if _human_ok(r) else r["fixed_transcript"]).strip()
+    return (r["reviewed_transcript"] if human_ok(r) else r["fixed_transcript"]).strip()
 
 
 def _kept(records: list[dict]) -> list[dict]:
-    return [r for r in records if _human_ok(r) or _auto_ok(r)]
+    return [r for r in records if human_ok(r) or _auto_ok(r)]
 
 
 def build_dataset(metadata_path: str | Path, dataset_dir: str | Path, root: str | Path,
                   rows_per_group: int = 64, parts_per_file: int = 2, max_parquet_mb: float = 400,
                   columns: list[str] | None = None, created_by: str | None = None,
-                  name_prefix: str | None = None) -> dict:
+                  name_prefix: str | None = None, single_part_files: list[int] | None = None) -> dict:
     """Write manifest.jsonl + the source's `parts_per_file` parquet parts for reviewed, non-rejected records.
-    Clips held back for manual correction (route needs_manual) are not in these parts: see build_manual_dataset."""
+    Clips held back for manual correction (needs_manual) are not in these parts: see build_manual_dataset."""
     metadata_path, root, dataset_dir = Path(metadata_path), Path(root), Path(dataset_dir)
     stem = metadata_path.stem
-    names = part_names(stem, parts_per_file, name_prefix)
+    names = part_names(stem, parts_per_file, name_prefix, single_part_files)
     out_dir = dataset_dir / stem
     records = read_json(metadata_path)
-    keep = [r for r in _kept(records) if r.get("route") != "needs_manual"]
-    counts = {s: sum(1 for r in records if r.get("review_status") == s and r.get("route") != "needs_manual")
+    keep = [r for r in _kept(records) if route(r) != "needs_manual"]
+    counts = {s: sum(1 for r in records if r.get("review_status") == s)
               for s in ("correct", "corrected", "reject")}
-    counts["held_back"] = sum(1 for r in records if r.get("route") == "needs_manual")
+    counts["held_back"] = sum(1 for r in records if route(r) == "needs_manual")
     counts["auto_ok"] = sum(1 for r in records if _auto_ok(r))
-    counts["unreviewed"] = sum(1 for r in records if not r.get("review_status") and not r.get("route"))
+    counts["unreviewed"] = sum(1 for r in records if not r.get("review_status") and not route(r))
 
     manifest = out_dir / "manifest.jsonl"
     _write_manifest(manifest, keep, root)
